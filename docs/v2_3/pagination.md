@@ -79,17 +79,17 @@ await paginate_tabular(
 
 ## 🎨 3. Быстрый старт: Фронтенд (JS / Svelte)
 
-На клиенте вам доступны контроллер [`createPaginator`](file:///c:/Users/user/Hobby/PyFerro/PyFerro2/frontend/src/rpc.js) и готовый визуальный компонент [`Pagination.svelte`](file:///c:/Users/user/Hobby/PyFerro/PyFerro2/frontend/src/Pagination.svelte).
+На клиенте вам доступны контроллер [`createPaginator`](../../frontend/src/rpc.js) и готовый визуальный компонент [`Pagination.svelte`](../../frontend/src/Pagination.svelte).
 
 ### Пример таблицы в Svelte-компоненте:
 ```svelte
 <script>
   import { onMount } from "svelte";
-  import { createPaginator } from "./rpc.js";
+  import { rpc, createPaginator } from "./rpc.js";
   import Pagination from "./Pagination.svelte";
 
   // 1. Создаем контроллер метода RPC
-  const books = createPaginator("Book.list", { limit: 20 });
+  const books = createPaginator((params) => rpc.call("Book.read", params), { limit: 20 });
 
   onMount(() => {
     books.load();

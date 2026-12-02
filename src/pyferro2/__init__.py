@@ -9,6 +9,11 @@ from pyferro2.cache import (
     cache_manager,
 )
 from pyferro2.db.pagination import decode_cursor, encode_cursor, paginate_tabular
+from pyferro2.rpc.contract import (
+    RpcContractIssue,
+    export_rpc_typescript,
+    verify_rpc_calls,
+)
 from pyferro2.seo import (
     HtmlBuilder,
     SeoConfig,
@@ -21,13 +26,16 @@ from pyferro2.seo import (
     register_sitemap_provider,
 )
 
-__version__ = "2.3.1"
+__version__ = "2.3.2"
 
 __all__ = [
     "__version__",
     "paginate_tabular",
     "encode_cursor",
     "decode_cursor",
+    "RpcContractIssue",
+    "export_rpc_typescript",
+    "verify_rpc_calls",
     "SeoConfig",
     "SeoPageData",
     "HtmlBuilder",

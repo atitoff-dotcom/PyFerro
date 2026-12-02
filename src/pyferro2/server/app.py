@@ -205,12 +205,70 @@ class PyFerroApp:
 
     def handle_cli(self, argv: list[str] | None = None) -> bool:
         """
-        Обрабатывает служебные CLI-флаги (например, --add-admin).
+        Обрабатывает служебные CLI-флаги (`--add-admin`, `--export-rpc-schema`,
+        `--export-rpc-ts`, `--check-frontend`).
         Возвращает True, если команда была обработана и сервер запускать не требуется.
         """
         args = argv if argv is not None else sys.argv[1:]
         if not args:
             return False
+
+        def _require_flag_value(flag: str) -> str:
+            idx = args.index(flag)
+            if idx + 1 >= len(args) or args[idx + 1].startswith("--"):
+                print(f"Ошибка: для флага '{flag}' требуется значение пути", file=sys.stderr)
+                sys.exit(2)
+            return args[idx + 1]
+
+        if "--export-rpc-schema" in args:
+            import json
+
+            out_path = Path(_require_flag_value("--export-rpc-schema"))
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            schema = self.router.export_schema()
+            out_path.write_text(
+                json.dumps(schema, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            print(f"RPC-схема ({len(schema)} методов) экспортирована в {out_path}")
+            return True
+
+        if "--export-rpc-ts" in args:
+            from pyferro2.rpc.contract import export_rpc_typescript
+
+            out_path = Path(_require_flag_value("--export-rpc-ts"))
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(export_rpc_typescript(self.router), encoding="utf-8")
+            print(
+                f"TypeScript RPC-контракт ({len(self.router.methods)} методов) "
+                f"экспортирован в {out_path}"
+            )
+            return True
+
+        if "--check-frontend" in args:
+            from pyferro2.rpc.contract import verify_rpc_calls
+
+            frontend_dir = Path(_require_flag_value("--check-frontend"))
+            try:
+                issues = verify_rpc_calls(self.router, frontend_dir)
+            except FileNotFoundError as exc:
+                print(f"Ошибка: {exc}", file=sys.stderr)
+                sys.exit(2)
+
+            if issues:
+                for issue in issues:
+                    print(
+                        f"{issue.file}:{issue.line} [{issue.kind}] "
+                        f"{issue.method}: {issue.message}",
+                        file=sys.stderr,
+                    )
+                sys.exit(1)
+
+            print(
+                f"OK: вызовы rpc.call в {frontend_dir} соответствуют контракту "
+                f"({len(self.router.methods)} методов)."
+            )
+            return True
 
         if "--add-admin" in args:
             username = "admin"

@@ -65,7 +65,7 @@
   let currentVerifyMethod = $state("");
   let verifyIssuesCount = $state(0);
   let verifyResult = $state(null);
-  let stopVerifyStream = null;
+  let verifyAbortController = null;
 
   function openVerifyModal() {
     showVerifyModal = true;
@@ -78,19 +78,19 @@
   }
 
   function closeVerifyModal() {
-    if (isVerifying && stopVerifyStream) {
-      stopVerifyStream();
-      stopVerifyStream = null;
+    if (isVerifying && verifyAbortController) {
+      verifyAbortController.abort();
+      verifyAbortController = null;
     }
     isVerifying = false;
     showVerifyModal = false;
   }
 
-  function startVerification() {
+  async function startVerification() {
     if (isVerifying) {
-      if (stopVerifyStream) {
-        stopVerifyStream();
-        stopVerifyStream = null;
+      if (verifyAbortController) {
+        verifyAbortController.abort();
+        verifyAbortController = null;
       }
       isVerifying = false;
       return;
@@ -104,38 +104,45 @@
     verifyResult = null;
 
     const delay = Math.max(Number(verifyDelayMs) || 10, 10);
+    const controller = new AbortController();
+    verifyAbortController = controller;
 
-    stopVerifyStream = rpc.stream("admin.verify_access", { delay_ms: delay }, {
-      onItem: (item) => {
-        if (!item) return;
-        if (item.done) {
-          verifyProgress = 100;
-          verifyResult = item;
-          verifyIssuesCount = item.issues?.length || 0;
-          isVerifying = false;
-          stopVerifyStream = null;
-        } else {
-          verifyProgress = item.progress ?? 0;
-          currentVerifyRole = item.current_role || "";
-          currentVerifyMethod = item.current_method || "";
-          verifyIssuesCount = item.issues_count ?? 0;
+    try {
+      const finalItem = await rpc.call(
+        "admin.verify_access",
+        { delay_ms: delay },
+        {
+          signal: controller.signal,
+          onItem: (item) => {
+            if (!item) return;
+            if (item.done) {
+              verifyProgress = 100;
+              verifyResult = item;
+              verifyIssuesCount = item.issues?.length || 0;
+            } else {
+              verifyProgress = item.progress ?? 0;
+              currentVerifyRole = item.current_role || "";
+              currentVerifyMethod = item.current_method || "";
+              verifyIssuesCount = item.issues_count ?? 0;
+            }
+          },
         }
-      },
-      onError: (err) => {
-        toast.error(err.message || "Ошибка верификации доступа");
-        isVerifying = false;
-        stopVerifyStream = null;
-      },
-      onDone: (finalItem) => {
-        if (finalItem && finalItem.done) {
-          verifyResult = finalItem;
-          verifyProgress = 100;
-          verifyIssuesCount = finalItem.issues?.length || 0;
-        }
-        isVerifying = false;
-        stopVerifyStream = null;
-      },
-    });
+      );
+      if (finalItem && finalItem.done) {
+        verifyResult = finalItem;
+        verifyProgress = 100;
+        verifyIssuesCount = finalItem.issues?.length || 0;
+      }
+    } catch (err) {
+      if (err?.name !== "AbortError") {
+        toast.error(err?.message || "Ошибка верификации доступа");
+      }
+    } finally {
+      if (verifyAbortController === controller) {
+        verifyAbortController = null;
+      }
+      isVerifying = false;
+    }
   }
 
   // Стандартные пояснения к действиям CRUD

@@ -18,10 +18,11 @@
    проверка ролей и разрешений выполняется мгновенно через `frozenset.isdisjoint`.
 """
 
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import inspect
-from typing import Any, get_type_hints
+from types import UnionType
+from typing import Any, Union, get_args, get_origin, get_type_hints
 
 import orjson
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -72,7 +73,62 @@ class RpcMethodSpec:
     allowed_params: frozenset[str]
     required_params: frozenset[str]
     accepts_kwargs: bool
+    param_types: tuple[tuple[str, str], ...] = ()
+    return_type: str = "any"
 
+
+def _normalize_type_hint(hint: Any) -> str:
+    """Нормализует Python-аннотацию типа в компактное строковое представление для схемы."""
+    if hint is inspect.Parameter.empty or hint is Any:
+        return "any"
+    if hint is None or hint is type(None):
+        return "null"
+    if hint is bool:
+        return "bool"
+    if hint is int:
+        return "int"
+    if hint is float:
+        return "float"
+    if hint is str:
+        return "str"
+
+    origin = get_origin(hint)
+    if origin is Union or isinstance(hint, UnionType):
+        parts: list[str] = []
+        for arg in get_args(hint):
+            norm = _normalize_type_hint(arg)
+            if norm not in parts:
+                parts.append(norm)
+        if not parts:
+            return "any"
+        if len(parts) == 1:
+            return parts[0]
+        return " | ".join(parts)
+
+    if origin in (AsyncIterator, AsyncGenerator):
+        args = get_args(hint)
+        return _normalize_type_hint(args[0]) if args else "any"
+
+    if origin in (list, tuple, set, frozenset, Sequence) or hint in (list, tuple, set, frozenset, Sequence):
+        return "list"
+    if origin in (dict, Mapping) or hint in (dict, Mapping):
+        return "dict"
+
+    if isinstance(hint, type):
+        if issubclass(hint, bool):
+            return "bool"
+        if issubclass(hint, int):
+            return "int"
+        if issubclass(hint, float):
+            return "float"
+        if issubclass(hint, str):
+            return "str"
+        if issubclass(hint, (list, tuple, set, frozenset, Sequence)):
+            return "list"
+        if issubclass(hint, (dict, Mapping)):
+            return "dict"
+
+    return "any"
 
 def check_rpc_access(spec: RpcMethodSpec, session_data: SessionData) -> bool:
     """
@@ -158,6 +214,7 @@ def _compile_method_spec(
     db_arg: str | None = None
 
     param_names: list[str] = []
+    param_types: list[tuple[str, str]] = []
     required_params: set[str] = set()
     accepts_kwargs = False
 
@@ -181,8 +238,11 @@ def _compile_method_spec(
             db_arg = param_name
         else:
             param_names.append(param_name)
+            param_types.append((param_name, _normalize_type_hint(hint)))
             if param.default is inspect.Parameter.empty:
                 required_params.add(param_name)
+
+    return_hint = type_hints.get("return", sig.return_annotation)
 
     return RpcMethodSpec(
         name=method_name,
@@ -199,6 +259,8 @@ def _compile_method_spec(
         allowed_params=frozenset(param_names),
         required_params=frozenset(required_params),
         accepts_kwargs=accepts_kwargs,
+        param_types=tuple(param_types),
+        return_type=_normalize_type_hint(return_hint),
     )
 
 
@@ -263,6 +325,26 @@ class RpcRouter:
         return sorted(
             spec.name for spec in self._methods.values() if spec.allowed_permissions
         )
+
+    def export_schema(self) -> dict[str, dict[str, Any]]:
+        """
+        Возвращает детерминированную (отсортированную по имени) схему всех
+        зарегистрированных RPC-методов без рефлексии в рантайме.
+        """
+        schema: dict[str, dict[str, Any]] = {}
+        for name in sorted(self._methods):
+            spec = self._methods[name]
+            schema[name] = {
+                "params": list(spec.param_names),
+                "required": sorted(spec.required_params),
+                "param_types": dict(spec.param_types),
+                "return_type": spec.return_type,
+                "accepts_kwargs": spec.accepts_kwargs,
+                "tabular": spec.tabular,
+                "is_stream": spec.is_stream,
+                "public": spec.public,
+            }
+        return schema
 
     def get_spec(self, method_name: str) -> RpcMethodSpec | None:
         """Мгновенно возвращает спецификацию метода по имени за O(1)."""

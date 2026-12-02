@@ -668,38 +668,71 @@ class RpcClient {
     }
   }
 
-  stream(method, params, { onItem, onError, onDone } = {}) {
+  _callStream(method, params = {}, options = {}) {
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      return Promise.reject(_makeAbortError());
+    }
+
     this.connect();
     const id = this.seq++;
-    this.streams.set(id, {
-      onItem: (item) => {
-        onItem?.(item);
-        if (item && item.done) {
-          this.streams.delete(id);
-          onDone?.(item);
-        }
-      },
-      onError: (err) => {
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(_makeAbortError());
+      };
+      const cleanup = () => {
         this.streams.delete(id);
-        onError?.(err);
-      },
-    });
-    const send = () => {
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+        if (signal) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      };
+
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
       }
-    };
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      send();
-    } else if (this.ws) {
-      this.ws.addEventListener("open", send, { once: true });
-    }
-    return () => {
-      this.streams.delete(id);
-    };
+
+      this.streams.set(id, {
+        onItem: (item) => {
+          if (settled) return;
+          options.onItem?.(item);
+          if (item && item.done) {
+            settled = true;
+            cleanup();
+            resolve(item);
+          }
+        },
+        onError: (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error(err?.message || "Ошибка RPC"));
+        },
+      });
+
+      const send = () => {
+        if (settled || signal?.aborted || !this.streams.has(id)) return;
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+        }
+      };
+
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        send();
+      } else if (this.ws) {
+        this.ws.addEventListener("open", send, { once: true });
+      }
+    });
   }
 
   async call(method, params = {}, options = {}) {
+    if (typeof options?.onItem === "function") {
+      return this._callStream(method, params, options);
+    }
     const rule = this.manifest.enabled ? this.manifest.rules?.[method] : null;
     const isCacheable = Boolean(rule && rule.c === 1 && options.policy !== "network-only");
     const isOutboxAllowed = Boolean((rule && rule.o === 1) || options.queueIfOffline);
@@ -819,32 +852,27 @@ class RpcClient {
   }
 }
 
-const client = new RpcClient();
-function rpcFn(method, params, options) {
-  return client.call(method, params, options);
-}
-export const rpc = new Proxy(rpcFn, {
-  get(target, prop) {
-    const val = Reflect.get(client, prop);
-    if (typeof val === "function") {
-      return val.bind(client);
-    }
-    return val;
-  },
-  set(target, prop, value) {
-    return Reflect.set(client, prop, value);
-  },
-});
+const _makeAbortError = () =>
+  typeof DOMException !== "undefined"
+    ? new DOMException("Aborted", "AbortError")
+    : Object.assign(new Error("Aborted"), { name: "AbortError" });
+
+export const rpc = new RpcClient();
 
 /**
  * Реактивный контроллер пагинации таблиц для RPC-методов PyFerro 2.0.
  */
-export function createPaginator(method, options = {}) {
+export function createPaginator(fetcher, options = {}) {
+  if (typeof fetcher !== "function") {
+    throw new TypeError(
+      "createPaginator expects a fetcher function, e.g. createPaginator((params) => rpc.call('Model.read', params))"
+    );
+  }
   let searchTimer = null;
   const listeners = new Set();
 
   const state = {
-    method,
+    fetcher,
     limit: options.limit || 20,
     page: 1,
     pages: 1,
@@ -908,7 +936,7 @@ export function createPaginator(method, options = {}) {
       };
 
       try {
-        const res = await rpc.call(state.method, params);
+        const res = await fetcher(params);
         state.items = res.items || [];
         state.total = res.total ?? 0;
         state.pages = res.pages ?? (state.total ? Math.ceil(state.total / state.limit) : 1);
