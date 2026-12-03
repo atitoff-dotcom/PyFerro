@@ -65,6 +65,7 @@ export async function logoutAdmin() {
     // Игнорируем сетевые ошибки при выходе
   }
   setStoredToken("");
+  rpc.disconnect();
   authState.userId = null;
   authState.username = "guest";
   authState.roles = [];

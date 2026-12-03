@@ -449,7 +449,9 @@ class RpcClient {
   constructor() {
     this.ws = null;
     this.seq = 1;
-    this.pending = new Map();
+    this._reconnectDelay = 1000;
+    this._reconnectTimer = null;
+    this._manualClose = false;
     this.streams = new Map();
     this.inFlight = new Map();
     this.listeners = new Map();
@@ -520,15 +522,18 @@ class RpcClient {
   }
 
   connect() {
+    this._manualClose = false;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const token = getStoredToken();
     const qs = token ? `?token=${encodeURIComponent(token)}` : "";
-    this.ws = new WebSocket(`${proto}//${window.location.host}/ws${qs}`);
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws${qs}`);
+    this.ws = ws;
 
     this.ws.onopen = () => {
+      this._reconnectDelay = 1000;
       this.flushOutbox();
     };
 
@@ -571,28 +576,50 @@ class RpcClient {
         if (packet.error) {
           handler.onError?.(packet.error);
           this.streams.delete(packet.id);
+        } else if (packet["$stream"] === "end") {
+          handler.onEnd?.();
+          this.streams.delete(packet.id);
         } else {
           handler.onItem?.(unpackTabular(packet.result));
         }
         return;
       }
-
-      if (packet.id !== undefined && this.pending.has(packet.id)) {
-        const { resolve, reject } = this.pending.get(packet.id);
-        this.pending.delete(packet.id);
-        if (packet.error) {
-          reject(new Error(packet.error.message || "Ошибка RPC"));
-        } else {
-          resolve(packet);
-        }
-      }
     };
 
     this.ws.onclose = (ev) => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+
+      // Обрыв соединения: завершаем все активные стримы ошибкой (отменённые через AbortSignal уже удалены)
+      const closedErr = { message: "Соединение WebSocket закрыто", code: "WS_CLOSED" };
+      for (const handler of [...this.streams.values()]) {
+        handler.onError?.(closedErr);
+      }
+      this.streams.clear();
+
       if (ev.code === 1008 || ev.code === 4001) {
         this.onPermissionDisconnect?.();
+        return;
       }
+      this._scheduleReconnect();
     };
+  }
+
+  disconnect() {
+    this._manualClose = true;
+    clearTimeout(this._reconnectTimer);
+    this._reconnectTimer = null;
+    this.ws?.close();
+  }
+
+  _scheduleReconnect() {
+    if (this._manualClose || this._reconnectTimer) return;
+    const delay = this._reconnectDelay * (0.8 + Math.random() * 0.4);
+    this._reconnectDelay = Math.min(this._reconnectDelay * 2, 30000);
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
+      this.connect();
+    }, delay);
   }
 
   on(event, handler) {
@@ -696,9 +723,11 @@ class RpcClient {
         signal.addEventListener("abort", onAbort, { once: true });
       }
 
+      let lastItem;
       this.streams.set(id, {
         onItem: (item) => {
           if (settled) return;
+          lastItem = item;
           options.onItem?.(item);
           if (item && item.done) {
             settled = true;
@@ -706,11 +735,19 @@ class RpcClient {
             resolve(item);
           }
         },
+        onEnd: () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(lastItem);
+        },
         onError: (err) => {
           if (settled) return;
           settled = true;
           cleanup();
-          reject(new Error(err?.message || "Ошибка RPC"));
+          const e = new Error(err?.message || "Ошибка RPC");
+          if (err?.code) e.code = err.code;
+          reject(e);
         },
       });
 

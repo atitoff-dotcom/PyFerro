@@ -10,6 +10,7 @@
 """
 
 from http.cookies import SimpleCookie
+import logging
 import secrets
 import time
 from typing import Any
@@ -22,6 +23,11 @@ from pyferro2.core.session_data import SessionData
 
 JWT_ALGORITHM = "HS256"
 DEFAULT_TOKEN_TTL = 7 * 24 * 3600  # 7 суток
+DEFAULT_DEV_SECRET_KEY = "pyferro2-dev-secret-key-change-in-prod-32b"
+SWEEP_INTERVAL = 300  # секунд между автоматическими выметаниями
+SWEEP_MIN_SIZE = 1024  # минимальный размер хранилища для выметания по росту
+
+logger = logging.getLogger(__name__)
 
 
 class TokenManager:
@@ -29,22 +35,39 @@ class TokenManager:
     Управляет сессионными JWT-токенами и целевыми (capability) токенами для файлов.
     """
 
-    __slots__ = ("secret_key", "default_ttl", "_cache", "_revoked_jtis", "_revoked_users")
+    __slots__ = (
+        "secret_key",
+        "default_ttl",
+        "_cache",
+        "_revoked_jtis",
+        "_revoked_users",
+        "_last_sweep",
+        "_sweep_size",
+    )
 
     def __init__(
         self,
-        secret_key: str = "pyferro2-dev-secret-key-change-in-prod-32b",
+        secret_key: str = DEFAULT_DEV_SECRET_KEY,
         default_ttl: int = DEFAULT_TOKEN_TTL,
     ) -> None:
         if not secret_key:
             raise ValueError("secret_key не может быть пустым")
+        if secret_key == DEFAULT_DEV_SECRET_KEY:
+            logger.warning(
+                "TokenManager использует дефолтный dev-ключ secret_key; "
+                "задайте собственный секрет перед запуском в production"
+            )
         self.secret_key: str = secret_key
         self.default_ttl: int = default_ttl
         # Кэш активных токенов в памяти: token_str -> (SessionData, exp_timestamp, jti)
         self._cache: dict[str, tuple[SessionData, int, str]] = {}
-        self._revoked_jtis: set[str] = set()
-        # Отозванные пользователи: user_id -> timestamp отзыва (защищает и холодный путь jwt.decode)
+        # Отозванные jti: jti -> exp токена (после exp запись можно удалить)
+        self._revoked_jtis: dict[str, int] = {}
+        # Отозванные пользователи: user_id -> timestamp отзыва (защищает и холодный путь jwt.decode).
+        # Запись живёт default_ttl с момента отзыва.
         self._revoked_users: dict[int, int] = {}
+        self._last_sweep: int = int(time.time())
+        self._sweep_size: int = 0
 
     def issue_token(self, session_data: SessionData, ttl_seconds: int | None = None) -> str:
         """
@@ -56,8 +79,12 @@ class TokenManager:
 
         now = int(time.time())
         ttl = ttl_seconds if ttl_seconds is not None else self.default_ttl
+        if ttl > self.default_ttl:
+            raise ValueError("ttl_seconds не может превышать default_ttl")
         exp = now + ttl
         jti = secrets.token_hex(12)
+
+        self._maybe_sweep(now)
 
         if session_data.user_id is not None:
             self._revoked_users.pop(session_data.user_id, None)
@@ -140,9 +167,9 @@ class TokenManager:
             return
         cached = self._cache.pop(token, None)
         if cached is not None:
-            _, _, jti = cached
+            _, exp, jti = cached
             if jti:
-                self._revoked_jtis.add(jti)
+                self._revoked_jtis[jti] = exp
             return
 
         try:
@@ -154,7 +181,8 @@ class TokenManager:
             )
             jti = payload.get("jti")
             if jti:
-                self._revoked_jtis.add(str(jti))
+                exp = int(payload.get("exp") or (int(time.time()) + self.default_ttl))
+                self._revoked_jtis[str(jti)] = exp
         except Exception:
             pass
 
@@ -167,7 +195,43 @@ class TokenManager:
         for tok in to_remove:
             cached = self._cache.pop(tok, None)
             if cached and cached[2]:
-                self._revoked_jtis.add(cached[2])
+                self._revoked_jtis[cached[2]] = cached[1]
+
+    def sweep_expired(self, now: int | None = None) -> int:
+        """
+        Удаляет просроченные записи из `_cache`, `_revoked_jtis` и `_revoked_users`.
+
+        Запись отзыва пользователя живёт `default_ttl` с момента отзыва: к этому моменту
+        истекают все токены, выпущенные до отзыва (`issue_token` не допускает ttl > default_ttl).
+        Возвращает число удалённых записей.
+        """
+        if now is None:
+            now = int(time.time())
+        removed = 0
+
+        for tok in [t for t, (_, exp, _) in self._cache.items() if exp <= now]:
+            del self._cache[tok]
+            removed += 1
+        for jti in [j for j, exp in self._revoked_jtis.items() if exp <= now]:
+            del self._revoked_jtis[jti]
+            removed += 1
+        ttl = self.default_ttl
+        for uid in [u for u, revoked_at in self._revoked_users.items() if revoked_at + ttl <= now]:
+            del self._revoked_users[uid]
+            removed += 1
+
+        self._last_sweep = now
+        self._sweep_size = len(self._cache) + len(self._revoked_jtis)
+        return removed
+
+    def _maybe_sweep(self, now: int) -> None:
+        """Запускает выметание по интервалу или при двукратном росте хранилища."""
+        size = len(self._cache) + len(self._revoked_jtis)
+        if (
+            now - self._last_sweep >= SWEEP_INTERVAL
+            or size >= max(SWEEP_MIN_SIZE, 2 * self._sweep_size)
+        ):
+            self.sweep_expired(now)
 
     def issue_file_token(self, file_id: int, ttl_seconds: int = 3600) -> str:
         """

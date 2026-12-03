@@ -114,6 +114,28 @@ class TestMultiReturnAndGracefulDisconnect:
             {"jsonrpc": "2.0", "result": {"tick": 3}, "id": 77},
             {"jsonrpc": "2.0", "result": {"tick": 2}, "id": 77},
             {"jsonrpc": "2.0", "result": {"tick": 1}, "id": 77},
+            {"jsonrpc": "2.0", "result": None, "id": 77, "$stream": "end"},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_empty_stream_sends_end_marker_only(self, app: PyFerroApp) -> None:
+        class feed:
+            @app.router.rpc_method(public=True)
+            async def nothing():
+                return
+                yield
+
+        incoming = [
+            make_ws_message(
+                orjson.dumps({"jsonrpc": "2.0", "method": "feed.nothing", "params": {}, "id": 5}).decode()
+            ),
+            make_ws_close(),
+        ]
+        proto = MockRSGIWebsocketProtocol(incoming)
+        await app(MockRSGIScope(proto="websocket", path="/ws"), proto)
+
+        assert [orjson.loads(f) for f in proto.transport.sent_messages] == [
+            {"jsonrpc": "2.0", "result": None, "id": 5, "$stream": "end"},
         ]
 
     @pytest.mark.asyncio

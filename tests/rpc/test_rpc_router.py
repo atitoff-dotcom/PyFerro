@@ -293,11 +293,23 @@ class TestClassNestingAndRouterInclude:
         assert res == {"note": "created"}
 
 
-class TestDryRunAccessCheck:
-    """Проверка функциональности сухого прогона прав доступа (_dry: True)."""
+class TestCheckAccess:
+    """Проверка `RpcRouter.check_access` и отсутствия служебной семантики у параметра `_dry`."""
+
+    @staticmethod
+    def _session(uid: int, permissions: frozenset[str]) -> Session:
+        return Session(
+            session_id=f"s-{uid}",
+            data=SessionData(
+                user_id=uid,
+                username=f"user{uid}",
+                roles=frozenset({USER_ROLE}),
+                permissions=permissions,
+            ),
+        )
 
     @pytest.mark.asyncio
-    async def test_dry_run_bypasses_params_validation_and_handler_call(self, router: RpcRouter) -> None:
+    async def test_check_access_does_not_call_handler(self, router: RpcRouter) -> None:
         handler_called = False
 
         class demo:
@@ -307,61 +319,15 @@ class TestDryRunAccessCheck:
                 handler_called = True
                 return {"result": f"{a}:{b}"}
 
-        # 1. Сессия с доступом к методу demo.strict_action
-        allowed_session = Session(
-            session_id="s-allowed",
-            data=SessionData(
-                user_id=1,
-                username="editor",
-                roles=frozenset({USER_ROLE}),
-                permissions=frozenset({"demo.strict_action"}),
-            ),
-        )
+        allowed = self._session(1, frozenset({"demo.strict_action"}))
+        denied = self._session(2, frozenset())
 
-        # 2. Сессия без доступа к методу demo.strict_action
-        denied_session = Session(
-            session_id="s-denied",
-            data=SessionData(
-                user_id=2,
-                username="stranger",
-                roles=frozenset({USER_ROLE}),
-                permissions=frozenset(),
-            ),
-        )
-
-        # Вызов с _dry: True не требует передачи параметров `a` и `b` и не выбрасывает InvalidParamsError
-        res_allowed = await router.call("demo.strict_action", allowed_session, params={"_dry": True})
-        assert res_allowed is True
-        assert handler_called is False
-
-        res_denied = await router.call("demo.strict_action", denied_session, params={"_dry": True})
-        assert res_denied is False
-        assert handler_called is False
-
-        # Проверка через handle_packet (JSON-RPC ответ)
-        packet_allowed = {
-            "jsonrpc": "2.0",
-            "method": "demo.strict_action",
-            "params": {"_dry": True},
-            "id": 42,
-        }
-        resp_allowed_bytes = await router.handle_packet(packet_allowed, allowed_session)
-        assert resp_allowed_bytes is not None
-        assert orjson.loads(resp_allowed_bytes) == {"jsonrpc": "2.0", "result": True, "id": 42}
-
-        packet_denied = {
-            "jsonrpc": "2.0",
-            "method": "demo.strict_action",
-            "params": {"_dry": True},
-            "id": 43,
-        }
-        resp_denied_bytes = await router.handle_packet(packet_denied, denied_session)
-        assert resp_denied_bytes is not None
-        assert orjson.loads(resp_denied_bytes) == {"jsonrpc": "2.0", "result": False, "id": 43}
+        assert router.check_access("demo.strict_action", allowed.data) is True
+        assert router.check_access("demo.strict_action", denied.data) is False
         assert handler_called is False
 
     @pytest.mark.asyncio
-    async def test_dry_run_for_stream_method(self, router: RpcRouter) -> None:
+    async def test_check_access_for_stream_method(self, router: RpcRouter) -> None:
         gen_called = False
 
         class stream_demo:
@@ -372,16 +338,27 @@ class TestDryRunAccessCheck:
                 for i in range(count):
                     yield i
 
-        sess = Session(
-            session_id="s-stream",
-            data=SessionData(
-                user_id=1,
-                username="streamer",
-                roles=frozenset({USER_ROLE}),
-                permissions=frozenset({"stream_demo.generate_items"}),
-            ),
-        )
-
-        res = await router.call("stream_demo.generate_items", sess, params={"_dry": True})
-        assert res is True
+        sess = self._session(1, frozenset({"stream_demo.generate_items"}))
+        assert router.check_access("stream_demo.generate_items", sess.data) is True
         assert gen_called is False
+
+    def test_check_access_unknown_method(self, router: RpcRouter) -> None:
+        with pytest.raises(MethodNotFoundError):
+            router.check_access("no.such", self._session(1, frozenset()).data)
+
+    @pytest.mark.asyncio
+    async def test_dry_param_is_no_longer_special(self, router: RpcRouter) -> None:
+        class demo:
+            @router.rpc_method
+            async def strict_action(a: int, b: str) -> dict[str, Any]:
+                return {"result": f"{a}:{b}"}
+
+        allowed = self._session(1, frozenset({"demo.strict_action"}))
+        resp = await router.handle_packet(
+            {"jsonrpc": "2.0", "method": "demo.strict_action", "params": {"_dry": True}, "id": 1},
+            allowed,
+        )
+        assert resp is not None
+        payload = orjson.loads(resp)
+        assert "result" not in payload
+        assert payload["error"]["code"] == JsonRpcErrorCode.INVALID_PARAMS

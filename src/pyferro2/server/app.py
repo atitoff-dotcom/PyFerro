@@ -14,6 +14,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+import logging
 import mimetypes
 from pathlib import Path
 import secrets
@@ -50,6 +51,7 @@ from pyferro2.seo.sitemap import handle_sitemap_http
 from pyferro2.oauth.rpc import register_oauth_rpc
 from pyferro2.server.auth_rpc import register_auth_rpc
 from pyferro2.server.tokens import TokenManager, extract_token_from_scope
+logger = logging.getLogger(__name__)
 _JSON_CONTENT_TYPE: tuple[str, str] = ("content-type", "application/json; charset=utf-8")
 _FILE_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("x-content-type-options", "nosniff"),
@@ -190,11 +192,27 @@ class PyFerroApp:
         """Инициализирует таблицы БД, системные роли, кэш разрешений гостя, дерево SEO и правила кеша."""
         self.router.include(default_router)
         await self.db.create_tables()
+        await self._warn_pending_migrations()
         async with self.db.session() as session:
             await seed_system_roles(session)
             self.guest_session_data = await load_guest_session_data(session)
             await load_seo_from_db(session)
             await load_cache_from_db(session)
+
+    async def _warn_pending_migrations(self) -> None:
+        """Пишет WARNING, если в БД есть неприменённые миграции (применяются через `--migrate`)."""
+        from pyferro2.migrations.runner import get_pending
+
+        try:
+            async with self.db.session() as session:
+                pending = await get_pending(session)
+        except Exception:
+            return
+        if pending:
+            logger.warning(
+                "В БД есть неприменённые миграции (%s). Выполните: python -m pyferro2 --migrate",
+                ", ".join(f"v{m.version}" for m in pending),
+            )
 
     async def shutdown(self) -> None:
         """Корректно закрывает активные сессии и соединения с БД."""
@@ -268,6 +286,19 @@ class PyFerroApp:
                 f"OK: вызовы rpc.call в {frontend_dir} соответствуют контракту "
                 f"({len(self.router.methods)} методов)."
             )
+            return True
+
+        if "--migrate" in args:
+            from pyferro2.migrations.runner import run_migrations
+
+            async def _migrate() -> list[str]:
+                return await run_migrations(self.db)
+
+            applied = asyncio.run(_migrate())
+            if applied:
+                print("Применены миграции: " + ", ".join(f"v{v}" for v in applied))
+            else:
+                print("Схема БД актуальна: ожидающих миграций нет.")
             return True
 
         if "--add-admin" in args:
@@ -483,8 +514,7 @@ class PyFerroApp:
         spec = self.router.get_spec(method_name) if type(method_name) is str else None
 
         # Если метод — мультиретурн (`async def ... yield`), стримим каждый yield с тем же id
-        is_dry = isinstance(packet.get("params"), dict) and packet.get("params").get("_dry") is True
-        if spec is not None and spec.is_stream and not is_dry:
+        if spec is not None and spec.is_stream:
             req_id = packet.get("id")
             raw_params = packet.get("params")
 
@@ -501,6 +531,15 @@ class PyFerroApp:
                             "id": req_id,
                         })
                         await transport.send_str(chunk_bytes.decode("utf-8"))
+                    # Протокольный маркер конца стрима (вне `result`, не смешивается с бизнес-данными)
+                    if req_id is not None and not session._closed:
+                        end_bytes = orjson.dumps({
+                            "jsonrpc": "2.0",
+                            "result": None,
+                            "id": req_id,
+                            "$stream": "end",
+                        })
+                        await transport.send_str(end_bytes.decode("utf-8"))
                 except RpcError as rpc_err:
                     if req_id is not None and not session._closed:
                         eb = encode_error(req_id, rpc_err.code, rpc_err.message, rpc_err.data)

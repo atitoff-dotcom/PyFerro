@@ -98,23 +98,14 @@ def register_crud_rpc(router: RpcRouter, crud_engine: CrudEngine) -> None:
             completed = 0
             issues: list[dict[str, Any]] = []
 
-            test_session = Session(session_id="verify_access_check", data=contexts[0][1])
-
             for role_name, context_data in contexts:
-                test_session.data = context_data
-
                 for method_name in methods:
                     spec = router.get_spec(method_name)
                     if spec is None:
                         completed += 1
                         continue
 
-                    actual_access = await router.call(
-                        method_name,
-                        test_session,
-                        params={"_dry": True},
-                        db=db,
-                    )
+                    actual_access = router.check_access(method_name, context_data)
 
                     expected_access = False
                     if spec.public or context_data.is_admin:

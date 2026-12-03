@@ -22,6 +22,7 @@ from pyferro2.cache.models import (
     CacheRule,
     CacheRuleRecord,
 )
+from pyferro2.db.engine import set_cache_hooks
 
 # Контекстная переменная для отслеживания таблиц БД, прочитанных в рамках текущего RPC-вызова
 _active_table_tracker: ContextVar[set[str] | None] = ContextVar(
@@ -301,6 +302,8 @@ class CacheManager:
 
 # Глобальный синглтон менеджера кеша
 cache_manager = CacheManager()
+
+set_cache_hooks(_active_table_tracker, record_read_table, cache_manager.invalidate_tables)
 
 
 async def load_cache_from_db(session: AsyncSession) -> CacheConfig:

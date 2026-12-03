@@ -291,6 +291,7 @@ async def test_full_application_lifecycle(tmp_path: Path) -> None:
         assert text_frames == [
             {"jsonrpc": "2.0", "result": {"event": "book_pulse", "step": 1}, "id": 500},
             {"jsonrpc": "2.0", "result": {"event": "book_pulse", "step": 2}, "id": 500},
+            {"jsonrpc": "2.0", "result": None, "id": 500, "$stream": "end"},
         ]
         assert proto.close_code == WsCloseCode.POLICY_VIOLATION
 

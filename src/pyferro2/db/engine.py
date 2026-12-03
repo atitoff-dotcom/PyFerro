@@ -8,7 +8,7 @@
 - `PRAGMA synchronous=NORMAL` (высокая скорость записи при сохранении надежности WAL)
 """
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -24,6 +24,24 @@ from sqlalchemy.orm import Session as SyncSession
 from pyferro2.db.base import Base
 
 DEFAULT_DB_URL = "sqlite+aiosqlite:///pyferro2.db"
+
+# Коллбеки подсистемы кеша. Привязываются из `pyferro2.cache.manager` через `set_cache_hooks`
+# (прямой импорт здесь невозможен из-за циклической зависимости), поэтому SQL-хуки не делают import.
+_cache_tracker: Any = None
+_cache_record_read: Callable[[str], None] | None = None
+_cache_invalidate_tables: Callable[[set[str]], None] | None = None
+
+
+def set_cache_hooks(
+    tracker: Any,
+    record_read: Callable[[str], None],
+    invalidate_tables: Callable[[set[str]], None],
+) -> None:
+    """Привязывает ContextVar-трекер чтений, запись чтения таблицы и инвалидацию кеша к SQL-хукам."""
+    global _cache_tracker, _cache_record_read, _cache_invalidate_tables
+    _cache_tracker = tracker
+    _cache_record_read = record_read
+    _cache_invalidate_tables = invalidate_tables
 
 
 def _extract_from_clause_tables(clause: Any, out: set[str]) -> None:
@@ -68,13 +86,10 @@ def _extract_statement_tables(orm_execute_state: Any) -> set[str]:
 @event.listens_for(SyncSession, "do_orm_execute")
 def _on_session_orm_execute(orm_execute_state: Any) -> None:
     if getattr(orm_execute_state, "is_select", False):
-        from pyferro2.cache.manager import _active_table_tracker
-
-        if _active_table_tracker.get() is not None:
-            from pyferro2.cache.manager import record_read_table
-
+        tracker = _cache_tracker
+        if tracker is not None and tracker.get() is not None and _cache_record_read is not None:
             for tbl in _extract_statement_tables(orm_execute_state):
-                record_read_table(tbl)
+                _cache_record_read(tbl)
     elif (
         getattr(orm_execute_state, "is_insert", False)
         or getattr(orm_execute_state, "is_update", False)
@@ -99,10 +114,8 @@ def _on_session_after_flush(session: SyncSession, _flush_context: Any) -> None:
 @event.listens_for(SyncSession, "after_commit")
 def _on_session_after_commit(session: SyncSession) -> None:
     mutated: set[str] | None = session.info.pop("_pf_mutated_tables", None)
-    if mutated:
-        from pyferro2.cache.manager import cache_manager
-
-        cache_manager.invalidate_tables(mutated)
+    if mutated and _cache_invalidate_tables is not None:
+        _cache_invalidate_tables(mutated)
 
 
 @event.listens_for(SyncSession, "after_rollback")
