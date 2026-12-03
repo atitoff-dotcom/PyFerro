@@ -538,3 +538,96 @@ class TestCoreFileSubsystem:
         )
         assert slow_proto.status == 408
         assert list(tx.tmp_dir.iterdir()) == []
+
+
+class TestPyFerroAppRun:
+    """Тесты выбора способа запуска Granian в PyFerroApp.run() (включая Python 3.14)."""
+
+    @staticmethod
+    def _patch_fake_granian(monkeypatch: pytest.MonkeyPatch, captured: dict[str, Any]) -> None:
+        import sys
+        import types
+
+        class FakeGranian:
+            def __init__(self, target: Any, **kwargs: Any) -> None:
+                captured["target"] = target
+                captured["kwargs"] = kwargs
+
+            def serve(self, target_loader: Any = None) -> None:
+                captured["target_loader"] = target_loader
+
+        fake_mod = types.ModuleType("granian")
+        fake_mod.Granian = FakeGranian  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "granian", fake_mod)
+
+    def test_run_switches_to_fork_on_linux_when_available(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import multiprocessing
+        import sys
+
+        captured: dict[str, Any] = {}
+        self._patch_fake_granian(monkeypatch, captured)
+
+        set_calls: list[tuple[str, bool]] = []
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(multiprocessing, "get_all_start_methods", lambda: ["fork", "spawn", "forkserver"])
+        monkeypatch.setattr(multiprocessing, "get_start_method", lambda allow_none=False: "forkserver")
+        monkeypatch.setattr(
+            multiprocessing,
+            "set_start_method",
+            lambda method, force=False: set_calls.append((method, force)),
+        )
+
+        app = PyFerroApp(db=Database("sqlite+aiosqlite:///:memory:"))
+        app.run(host="127.0.0.1", port=9000)
+
+        assert set_calls == [("fork", True)]
+        assert captured["target"] is app
+
+    def test_run_resolves_main_target_on_non_fork_platform(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import multiprocessing
+        import sys
+        import types
+
+        captured: dict[str, Any] = {}
+        self._patch_fake_granian(monkeypatch, captured)
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(multiprocessing, "get_all_start_methods", lambda: ["spawn"])
+        app = PyFerroApp(db=Database("sqlite+aiosqlite:///:memory:"))
+        fake_main = types.ModuleType("__main__")
+        fake_main.__file__ = "my_service.py"
+        fake_main.web_app = app  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "__main__", fake_main)
+
+        app.run(host="127.0.0.1", port=9001)
+        assert captured["target"] == "my_service:web_app"
+
+        # Если app не найден в __main__, должна быть понятная ошибка вместо PicklingError
+        del fake_main.web_app
+        with pytest.raises(RuntimeError, match="granian --interface rsgi"):
+            app.run(host="127.0.0.1", port=9001)
+
+    def test_run_explicit_string_target_skips_start_method_change(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import multiprocessing
+
+        captured: dict[str, Any] = {}
+        self._patch_fake_granian(monkeypatch, captured)
+
+        called = False
+
+        def fail_if_called(*args: Any, **kwargs: Any) -> None:
+            nonlocal called
+            called = True
+
+        monkeypatch.setattr(multiprocessing, "set_start_method", fail_if_called)
+
+        app = PyFerroApp(db=Database("sqlite+aiosqlite:///:memory:"))
+        app.run(target="main:app")
+
+        assert called is False
+        assert captured["target"] == "main:app"

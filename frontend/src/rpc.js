@@ -448,6 +448,7 @@ function generateUuid() {
 class RpcClient {
   constructor() {
     this.ws = null;
+    this._wsToken = null;
     this.seq = 1;
     this._reconnectDelay = 1000;
     this._reconnectTimer = null;
@@ -523,11 +524,19 @@ class RpcClient {
 
   connect() {
     this._manualClose = false;
+    const token = getStoredToken() || "";
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
-      return;
+      if (this._wsToken === token) {
+        return;
+      }
+      const prev = this.ws;
+      this.ws = null;
+      prev.close();
     }
+    clearTimeout(this._reconnectTimer);
+    this._reconnectTimer = null;
+    this._wsToken = token;
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const token = getStoredToken();
     const qs = token ? `?token=${encodeURIComponent(token)}` : "";
     const ws = new WebSocket(`${proto}//${window.location.host}/ws${qs}`);
     this.ws = ws;
@@ -589,6 +598,7 @@ class RpcClient {
     this.ws.onclose = (ev) => {
       if (this.ws !== ws) return;
       this.ws = null;
+      this._wsToken = null;
 
       // Обрыв соединения: завершаем все активные стримы ошибкой (отменённые через AbortSignal уже удалены)
       const closedErr = { message: "Соединение WebSocket закрыто", code: "WS_CLOSED" };
@@ -607,6 +617,7 @@ class RpcClient {
 
   disconnect() {
     this._manualClose = true;
+    this._wsToken = null;
     clearTimeout(this._reconnectTimer);
     this._reconnectTimer = null;
     this.ws?.close();

@@ -69,6 +69,20 @@ def _granian_target_loader(target: Any) -> Any:
     return target
 
 
+def _resolve_main_target(app: Any) -> str | None:
+    """Пытается определить строковый target `module:attr` для `app` в модуле `__main__`."""
+    main_mod = sys.modules.get("__main__")
+    main_file = getattr(main_mod, "__file__", None) if main_mod is not None else None
+    if not main_file:
+        return None
+    mod_name = Path(main_file).stem
+    if not mod_name.isidentifier():
+        return None
+    for attr_name, val in vars(main_mod).items():
+        if val is app and not attr_name.startswith("_"):
+            return f"{mod_name}:{attr_name}"
+    return None
+
 def _set_scope_session_data(scope: Any, session_data: SessionData) -> None:
     """Безопасно сохраняет актуальный SessionData в scope."""
     if isinstance(scope, dict):
@@ -355,10 +369,31 @@ class PyFerroApp:
                 "Для запуска сервера через app.run() установите granian: pip install granian"
             ) from exc
 
+        import multiprocessing
+
+        target = granian_kwargs.pop("target", self)
         target_loader = granian_kwargs.pop("target_loader", _granian_target_loader)
         interface = granian_kwargs.pop("interface", "rsgi")
+
+        if target is self:
+            if sys.platform != "darwin" and "fork" in multiprocessing.get_all_start_methods():
+                # На Linux в Python 3.14 метод по умолчанию — 'forkserver', из-за чего
+                # Granian переключается на 'spawn' и пытается сериализовать `self` через pickle.
+                if multiprocessing.get_start_method(allow_none=True) != "fork":
+                    multiprocessing.set_start_method("fork", force=True)
+            else:
+                resolved = _resolve_main_target(self)
+                if resolved is not None:
+                    target = resolved
+                else:
+                    raise RuntimeError(
+                        "На этой платформе Granian требует строковый target вместо экземпляра PyFerroApp. "
+                        "Запустите сервер через `granian --interface rsgi module:app` "
+                        "или передайте `app.run(target='module:app')`."
+                    )
+
         server = Granian(
-            target=self,
+            target=target,
             address=host,
             port=port,
             interface=interface,

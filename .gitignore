@@ -38,3 +38,10 @@ frontend/node_modules/
 .idea/
 *.swp
 *.bak
+
+# Runtime storage & local tooling
+/data/
+*.sqlite
+*.sqlite3
+.pytest_cache/
+.agentbox/
