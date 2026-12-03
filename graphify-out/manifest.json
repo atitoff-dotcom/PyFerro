@@ -12,9 +12,9 @@
     "semantic_hash": ""
   },
   "frontend/src/auth.svelte.js": {
-    "mtime": 1792921657.0,
-    "seen": 1792937793.0506883,
-    "ast_hash": "6de313ee1d786e5759ef248a2ba08dc4",
+    "mtime": 1796274101.3704302,
+    "seen": 1796277924.5250537,
+    "ast_hash": "cbcb9269aa95aa640978ff1105e8d72b",
     "semantic_hash": ""
   },
   "frontend/src/main.js": {
@@ -24,9 +24,9 @@
     "semantic_hash": ""
   },
   "frontend/src/rpc.js": {
-    "mtime": 1794334038.9569407,
-    "seen": 1794334813.969223,
-    "ast_hash": "abb57b45951e3b4920a15787a962583b",
+    "mtime": 1796277255.9696784,
+    "seen": 1796277924.5250564,
+    "ast_hash": "cc6f7ace320c59a90be133265a6085fe",
     "semantic_hash": ""
   },
   "frontend/vite.config.js": {
@@ -48,39 +48,33 @@
     "semantic_hash": ""
   },
   "tests/crud/test_crud_and_multireturn.py": {
-    "mtime": 1794334318.1358902,
-    "seen": 1794334813.9693365,
-    "ast_hash": "a068a16025c006189a04842e8ba59fcc",
+    "mtime": 1796274989.5588837,
+    "seen": 1796277924.5251648,
+    "ast_hash": "66c8a6e3fcbeee33a2bfa7eca7023373",
     "semantic_hash": ""
   },
   "tests/rpc/test_rpc_router.py": {
-    "mtime": 1794334250.1821847,
-    "seen": 1794334813.969339,
-    "ast_hash": "1b63f0498efbd317d7982196b345ebea",
+    "mtime": 1796275168.1798048,
+    "seen": 1796277924.5251696,
+    "ast_hash": "2a774c07955a0e3d3b65fa1772e4d896",
     "semantic_hash": ""
   },
   "tests/server/test_server_and_files.py": {
-    "mtime": 1792997104.6251414,
-    "seen": 1793347829.5875869,
-    "ast_hash": "afaabdc363d5b498e266cd6b7164fade",
+    "mtime": 1796277725.8267176,
+    "seen": 1796277924.525172,
+    "ast_hash": "2f26264f3ac0c69c16ae6ea0ef2fcf6f",
     "semantic_hash": ""
   },
   "tests/test_e2e_lifecycle.py": {
-    "mtime": 1792939996.5106285,
-    "seen": 1792945958.950552,
-    "ast_hash": "f6414a351a8568255f95843d2a0fcabd",
+    "mtime": 1796275015.887609,
+    "seen": 1796277924.5251744,
+    "ast_hash": "ceec6f2c48cccbe8718115493ba7cc7e",
     "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1792996357.8001726,
-    "seen": 1793347829.5875962,
-    "ast_hash": "fb65b941530aaeb5c43277568e33f014",
-    "semantic_hash": ""
-  },
-  "ROADMAP_V2.md": {
-    "mtime": 1793271815.2070253,
-    "seen": 1793347829.5875974,
-    "ast_hash": "f413a5c45d732f1c3e0a8cf2ea450b4d",
+    "mtime": 1796184060.3325129,
+    "seen": 1796277924.525178,
+    "ast_hash": "03725832474cb51fe404c1ed2dd14a7a",
     "semantic_hash": ""
   },
   "frontend/index.html": {
@@ -102,9 +96,9 @@
     "semantic_hash": ""
   },
   "pyproject.toml": {
-    "mtime": 1794302492.5747833,
-    "seen": 1794334813.9692473,
-    "ast_hash": "faf8ea4cace344fb73dcaf27a03d3ab0",
+    "mtime": 1796183393.8638654,
+    "seen": 1796277924.5250788,
+    "ast_hash": "c35f38d90f4bcc67a95bbf9205b0cf90",
     "semantic_hash": ""
   },
   "release.py": {
@@ -114,9 +108,9 @@
     "semantic_hash": ""
   },
   "GEMINI.md": {
-    "mtime": 1793272045.1083708,
-    "seen": 1793347829.5875916,
-    "ast_hash": "5bf7a3966ac797e008fe07ae86ea548d",
+    "mtime": 1796184059.3124833,
+    "seen": 1796277924.5251768,
+    "ast_hash": "a4b151115a1999fd9541079995831a11",
     "semantic_hash": ""
   },
   "frontend/src/Pagination.svelte": {
@@ -131,12 +125,6 @@
     "ast_hash": "33e02645869a83772eb7872358970f60",
     "semantic_hash": ""
   },
-  "PAGINATION.md": {
-    "mtime": 1792953609.3869457,
-    "seen": 1792953946.178377,
-    "ast_hash": "e6b745e0f858ba31bb797c4b1d5e55e8",
-    "semantic_hash": ""
-  },
   "frontend/src/HelpView.svelte": {
     "mtime": 1793211241.3682728,
     "seen": 1793347829.5874817,
@@ -144,9 +132,9 @@
     "semantic_hash": ""
   },
   "frontend/src/PermissionsView.svelte": {
-    "mtime": 1794334146.6716027,
-    "seen": 1794334813.9692154,
-    "ast_hash": "e8751630e04d9ece1760a2e1c3517d81",
+    "mtime": 1796182509.7982895,
+    "seen": 1796277924.5250494,
+    "ast_hash": "d3d8c38bc511ac9a7020084e9568bc11",
     "semantic_hash": ""
   },
   "frontend/src/SeoView.svelte": {
@@ -252,9 +240,9 @@
     "semantic_hash": ""
   },
   "src/pyferro2/__init__.py": {
-    "mtime": 1794302492.5747833,
-    "seen": 1794334813.9692502,
-    "ast_hash": "190354073f7f9470d37397e95143136d",
+    "mtime": 1796183395.075888,
+    "seen": 1796277924.5250812,
+    "ast_hash": "1c60ac75fff0a832ed7c5cd9e9893b64",
     "semantic_hash": ""
   },
   "src/pyferro2/__main__.py": {
@@ -330,9 +318,9 @@
     "semantic_hash": ""
   },
   "src/pyferro2/crud/rpc.py": {
-    "mtime": 1794333970.2832596,
-    "seen": 1794334813.969275,
-    "ast_hash": "8530da802c5c76d4ab5f493dce7871bb",
+    "mtime": 1796275200.960708,
+    "seen": 1796277924.5251014,
+    "ast_hash": "00eb44199f524ea5eadb230c1726c269",
     "semantic_hash": ""
   },
   "src/pyferro2/crud/spec.py": {
@@ -354,9 +342,9 @@
     "semantic_hash": ""
   },
   "src/pyferro2/db/engine.py": {
-    "mtime": 1794300802.416658,
-    "seen": 1794334813.9692805,
-    "ast_hash": "09b4c40867bf501ab71e9987314af37b",
+    "mtime": 1796274304.2560117,
+    "seen": 1796277924.5251064,
+    "ast_hash": "c54520f322d9f22038fdbc1dbcd08624",
     "semantic_hash": ""
   },
   "src/pyferro2/db/pagination.py": {
@@ -396,8 +384,8 @@
     "semantic_hash": ""
   },
   "src/pyferro2/help/help_data.json": {
-    "mtime": 1794335608.012995,
-    "seen": 1794335621.9965472,
+    "mtime": 1796277908.443783,
+    "seen": 1796277924.5251155,
     "ast_hash": "83101dabefedd227e7ec47bfc4ad4215",
     "semantic_hash": ""
   },
@@ -426,9 +414,9 @@
     "semantic_hash": ""
   },
   "src/pyferro2/rpc/__init__.py": {
-    "mtime": 1792915493.0,
-    "seen": 1793347829.587551,
-    "ast_hash": "e56a1d88f66bf7f53ea39dbf49e8c509",
+    "mtime": 1796182442.6202686,
+    "seen": 1796277924.5251358,
+    "ast_hash": "c5a387f6de05a54a5802744db6d20d55",
     "semantic_hash": ""
   },
   "src/pyferro2/rpc/errors.py": {
@@ -438,9 +426,9 @@
     "semantic_hash": ""
   },
   "src/pyferro2/rpc/router.py": {
-    "mtime": 1794333860.2165966,
-    "seen": 1794334813.9693112,
-    "ast_hash": "987e920eb12634c8f2535c6e38cbbc7a",
+    "mtime": 1796275167.6877913,
+    "seen": 1796277924.5251398,
+    "ast_hash": "e463d4a3cef6b474dac2eff30b65153e",
     "semantic_hash": ""
   },
   "src/pyferro2/seo/__init__.py": {
@@ -516,9 +504,9 @@
     "semantic_hash": ""
   },
   "src/pyferro2/server/app.py": {
-    "mtime": 1794333875.8729727,
-    "seen": 1794334813.9693267,
-    "ast_hash": "7fe8f3ca63223db07d00ca8d2937c3dc",
+    "mtime": 1796277685.3975954,
+    "seen": 1796277924.5251553,
+    "ast_hash": "d3bd83ad465620352492b200b3f9115e",
     "semantic_hash": ""
   },
   "src/pyferro2/server/auth_rpc.py": {
@@ -534,9 +522,9 @@
     "semantic_hash": ""
   },
   "src/pyferro2/server/tokens.py": {
-    "mtime": 1792994292.218036,
-    "seen": 1793347829.5875707,
-    "ast_hash": "2360247f63ff91bba8f1206d16bf6cd1",
+    "mtime": 1796273916.0333352,
+    "seen": 1796277924.525159,
+    "ast_hash": "c62b746008c55b2f2ad9da473509db14",
     "semantic_hash": ""
   },
   "tests/help/test_help.py": {
@@ -549,18 +537,6 @@
     "mtime": 1794137380.8775692,
     "seen": 1794139401.5417798,
     "ast_hash": "96e332814bf8cc31c5eeddc3c09609d5",
-    "semantic_hash": ""
-  },
-  "GUI.md": {
-    "mtime": 1793261479.104488,
-    "seen": 1793347829.5875926,
-    "ast_hash": "76a45dc5e93e306dbcd0946a09788260",
-    "semantic_hash": ""
-  },
-  "NGINX.md": {
-    "mtime": 1792997137.222089,
-    "seen": 1793347829.5875938,
-    "ast_hash": "3b5533c3b6a931eb31c87e2a000f6c6e",
     "semantic_hash": ""
   },
   "docs/help/01_getting_started.md": {
@@ -660,9 +636,9 @@
     "semantic_hash": ""
   },
   "src/pyferro2/cache/manager.py": {
-    "mtime": 1794299791.1067145,
-    "seen": 1794334813.9692605,
-    "ast_hash": "4da13adf66208d0eb03a9c61d7f55374",
+    "mtime": 1796274304.4480171,
+    "seen": 1796277924.5250895,
+    "ast_hash": "5e983e458d4d8a0f67d5616ac20e9730",
     "semantic_hash": ""
   },
   "src/pyferro2/cache/models.py": {
@@ -693,6 +669,90 @@
     "mtime": 1794300851.0060043,
     "seen": 1794334813.9693573,
     "ast_hash": "c1c538778a14840af9dd4a3d7e326a10",
+    "semantic_hash": ""
+  },
+  "src/pyferro2/migrations/migration_v2_4_0.py": {
+    "mtime": 1796274864.3954356,
+    "seen": 1796277924.5251245,
+    "ast_hash": "ffbbaaaabaad6e464d6067edd2f908a9",
+    "semantic_hash": ""
+  },
+  "src/pyferro2/migrations/runner.py": {
+    "mtime": 1796274864.3314338,
+    "seen": 1796277924.525126,
+    "ast_hash": "4fa1f02bb5ae5dc285e543323e9fe506",
+    "semantic_hash": ""
+  },
+  "src/pyferro2/rpc/contract.py": {
+    "mtime": 1796182634.206252,
+    "seen": 1796277924.5251372,
+    "ast_hash": "d43593dfc1747c74afdb23168073985c",
+    "semantic_hash": ""
+  },
+  "tests/migrations/test_migration_runner.py": {
+    "mtime": 1796274885.348013,
+    "seen": 1796277924.525167,
+    "ast_hash": "57c5add55a2970253c8a4579cd4bf44c",
+    "semantic_hash": ""
+  },
+  "tests/rpc/test_rpc_contract.py": {
+    "mtime": 1796182682.8078568,
+    "seen": 1796277924.5251684,
+    "ast_hash": "e139d8fbc62b6c2ae5a7aeee71521e2c",
+    "semantic_hash": ""
+  },
+  "tests/server/test_tokens_sweep.py": {
+    "mtime": 1796274171.5923617,
+    "seen": 1796277924.5251732,
+    "ast_hash": "f718e8565c11e4a4ed08e29d851d517b",
+    "semantic_hash": ""
+  },
+  "docs/new_version/audit_and_plan.md": {
+    "mtime": 1796275296.7833483,
+    "seen": 1796277924.5251853,
+    "ast_hash": "fa517ad63dd468189cc3c86d05664a25",
+    "semantic_hash": ""
+  },
+  "docs/v2_3/create_app_v2_3_2.md": {
+    "mtime": 1796184062.3165705,
+    "seen": 1796277924.5251863,
+    "ast_hash": "ae1e05bd9b040d7d21aca0f3ab5202df",
+    "semantic_hash": ""
+  },
+  "docs/v2_3/gui.md": {
+    "mtime": 1793261479.104488,
+    "seen": 1796277924.5251875,
+    "ast_hash": "76a45dc5e93e306dbcd0946a09788260",
+    "semantic_hash": ""
+  },
+  "docs/v2_3/migrate_app_v2_3_1_to_v2_3_2.md": {
+    "mtime": 1796183440.1767585,
+    "seen": 1796277924.525189,
+    "ast_hash": "23a25766f1458bcc5d88fbb6d1f42595",
+    "semantic_hash": ""
+  },
+  "docs/v2_3/nginx.md": {
+    "mtime": 1792997137.222089,
+    "seen": 1796277924.5251899,
+    "ast_hash": "3b5533c3b6a931eb31c87e2a000f6c6e",
+    "semantic_hash": ""
+  },
+  "docs/v2_3/pagination.md": {
+    "mtime": 1796184061.2885406,
+    "seen": 1796277924.5251908,
+    "ast_hash": "521da520775bdb521dccb191a86a6a05",
+    "semantic_hash": ""
+  },
+  "docs/v2_4/migrate_app_v2_3_x_to_v2_4_0.md": {
+    "mtime": 1796276022.0395472,
+    "seen": 1796277924.525192,
+    "ast_hash": "c707fecf36bbd298ddf8ce8b37b50202",
+    "semantic_hash": ""
+  },
+  "docs/v2_4/protocol_stream_end.md": {
+    "mtime": 1796275039.8242683,
+    "seen": 1796277924.525193,
+    "ast_hash": "5bcc33aeb80b1bd7c4bb85f869045a27",
     "semantic_hash": ""
   }
 }
