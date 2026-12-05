@@ -17,7 +17,7 @@ import logging
 import pkgutil
 import re
 
-from sqlalchemy import inspect, text
+from sqlalchemy import Column, MetaData, String, Table, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pyferro2.db.engine import Database
@@ -26,6 +26,14 @@ logger = logging.getLogger("pyferro.migrations")
 
 VERSION_TABLE = "pf_schema_version"
 _MODULE_RE = re.compile(r"^migration_v(\d+)_(\d+)_(\d+)$")
+
+_VERSION_METADATA = MetaData()
+_VERSION_TABLE = Table(
+    VERSION_TABLE,
+    _VERSION_METADATA,
+    Column("version", String(32), primary_key=True, nullable=False),
+    Column("applied_at", String(40), nullable=False),
+)
 
 
 class MigrationError(RuntimeError):
@@ -62,13 +70,7 @@ def discover_migrations() -> list[Migration]:
 
 
 async def ensure_version_table(session: AsyncSession) -> None:
-    await session.execute(
-        text(
-            f"CREATE TABLE IF NOT EXISTS {VERSION_TABLE} ("
-            "version VARCHAR(32) NOT NULL PRIMARY KEY, "
-            "applied_at VARCHAR(40) NOT NULL)"
-        )
-    )
+    await session.run_sync(lambda s: _VERSION_TABLE.create(s.connection(), checkfirst=True))
     await session.commit()
 
 

@@ -36,7 +36,7 @@ from pyferro2.core.session import Session
 from pyferro2.core.session_data import GUEST_SESSION_DATA, SessionData
 from pyferro2.crud.engine import CrudEngine
 from pyferro2.crud.rpc import register_crud_rpc
-from pyferro2.db.engine import Database
+from pyferro2.db.engine import Database, resolve_db_url
 from pyferro2.files.models import StoredFile
 from pyferro2.files.rpc import register_file_rpc
 from pyferro2.files.storage import FileMaxSizeExceededError, FileStorage
@@ -82,6 +82,29 @@ def _resolve_main_target(app: Any) -> str | None:
         if val is app and not attr_name.startswith("_"):
             return f"{mod_name}:{attr_name}"
     return None
+
+def extract_cli_db_url(args: list[str]) -> str | None:
+    """Извлекает URL БД из CLI-аргументов `--db` / `--database-url`."""
+    result: str | None = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("--db", "--database-url"):
+            if i + 1 >= len(args) or not args[i + 1].strip() or args[i + 1].startswith("--"):
+                print(f"Ошибка: для флага '{arg}' требуется URL базы данных", file=sys.stderr)
+                sys.exit(2)
+            result = args[i + 1].strip()
+            i += 2
+            continue
+        if arg.startswith("--db=") or arg.startswith("--database-url="):
+            flag, _, val = arg.partition("=")
+            if not val.strip():
+                print(f"Ошибка: для флага '{flag}' требуется URL базы данных", file=sys.stderr)
+                sys.exit(2)
+            result = val.strip()
+        i += 1
+    return result
+
 
 def _set_scope_session_data(scope: Any, session_data: SessionData) -> None:
     """Безопасно сохраняет актуальный SessionData в scope."""
@@ -237,8 +260,8 @@ class PyFerroApp:
 
     def handle_cli(self, argv: list[str] | None = None) -> bool:
         """
-        Обрабатывает служебные CLI-флаги (`--add-admin`, `--export-rpc-schema`,
-        `--export-rpc-ts`, `--check-frontend`).
+        Обрабатывает служебные CLI-флаги (`--migrate`, `--add-admin`, `--db`,
+        `--export-rpc-schema`, `--export-rpc-ts`, `--check-frontend`).
         Возвращает True, если команда была обработана и сервер запускать не требуется.
         """
         args = argv if argv is not None else sys.argv[1:]
@@ -251,6 +274,13 @@ class PyFerroApp:
                 print(f"Ошибка: для флага '{flag}' требуется значение пути", file=sys.stderr)
                 sys.exit(2)
             return args[idx + 1]
+
+        def _resolve_cli_db() -> Database:
+            cli_url = extract_cli_db_url(args)
+            if cli_url is None:
+                return self.db
+            resolved = resolve_db_url(cli_url)
+            return self.db if resolved == self.db.url else Database(resolved)
 
         if "--export-rpc-schema" in args:
             import json
@@ -305,8 +335,13 @@ class PyFerroApp:
         if "--migrate" in args:
             from pyferro2.migrations.runner import run_migrations
 
+            target_db = _resolve_cli_db()
+
             async def _migrate() -> list[str]:
-                return await run_migrations(self.db)
+                try:
+                    return await run_migrations(target_db)
+                finally:
+                    await target_db.close()
 
             applied = asyncio.run(_migrate())
             if applied:
@@ -316,6 +351,7 @@ class PyFerroApp:
             return True
 
         if "--add-admin" in args:
+            target_db = _resolve_cli_db()
             username = "admin"
             password = "admin"
             for i, arg in enumerate(args):
@@ -325,15 +361,18 @@ class PyFerroApp:
                     password = args[i + 1]
 
             async def _run() -> None:
-                await self.db.create_tables()
-                async with self.db.session() as session:
-                    user = await ensure_admin_user(session, username=username, password=password)
-                print("=" * 60)
-                print(" 🛡️  PyFerro 2.0: Администратор успешно создан / обновлен!")
-                print(f" 👤 Логин:  {user.username}")
-                print(f" 🔑 Пароль: {password}")
-                print(f" 👑 Роли:   {', '.join(r.name for r in user.roles)}")
-                print("=" * 60)
+                try:
+                    await target_db.create_tables()
+                    async with target_db.session() as session:
+                        user = await ensure_admin_user(session, username=username, password=password)
+                    print("=" * 60)
+                    print(" 🛡️  PyFerro 2.0: Администратор успешно создан / обновлен!")
+                    print(f" 👤 Логин:  {user.username}")
+                    print(f" 🔑 Пароль: {password}")
+                    print(f" 👑 Роли:   {', '.join(r.name for r in user.roles)}")
+                    print("=" * 60)
+                finally:
+                    await target_db.close()
 
             asyncio.run(_run())
             return True

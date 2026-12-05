@@ -4,7 +4,17 @@
 Выполните один раз перед запуском нового кода:
 
 ```bash
+# SQLite по умолчанию (или база из переменной окружения DATABASE_URL)
 python -m pyferro2 --migrate
+
+# PostgreSQL / внешняя БД через переменную окружения DATABASE_URL
+DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/appdb python -m pyferro2 --migrate
+
+# PostgreSQL / внешняя БД через явный флаг --db
+python -m pyferro2 --migrate --db postgresql+asyncpg://user:password@localhost:5432/appdb
+
+# Либо через точку входа приложения (использует Database(...), переданный в PyFerroApp)
+python main.py --migrate
 ```
 
 Команда создаёт таблицу `pf_schema_version` и применяет все ожидающие миграции (идемпотентно).

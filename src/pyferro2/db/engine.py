@@ -10,6 +10,8 @@
 
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+import importlib.util
+import os
 from typing import Any
 
 from sqlalchemy import event
@@ -24,6 +26,32 @@ from sqlalchemy.orm import Session as SyncSession
 from pyferro2.db.base import Base
 
 DEFAULT_DB_URL = "sqlite+aiosqlite:///pyferro2.db"
+
+
+def resolve_db_url(url: str | None = None) -> str:
+    """
+    Возвращает итоговый URL подключения к БД.
+
+    Приоритет: явный аргумент `url` -> переменная окружения `DATABASE_URL` -> `DEFAULT_DB_URL`.
+    Для PostgreSQL-URL без явного асинхронного драйвера (`postgres://` / `postgresql://`)
+    подставляет доступный драйвер (`postgresql+asyncpg://` или `postgresql+psycopg://`).
+    """
+    raw = (url if url else os.environ.get("DATABASE_URL") or DEFAULT_DB_URL).strip()
+    if raw.startswith("postgres://"):
+        suffix = raw[len("postgres://") :]
+        return f"{_pick_postgres_async_scheme()}://{suffix}"
+    if raw.startswith("postgresql://"):
+        suffix = raw[len("postgresql://") :]
+        return f"{_pick_postgres_async_scheme()}://{suffix}"
+    return raw
+
+
+def _pick_postgres_async_scheme() -> str:
+    if importlib.util.find_spec("asyncpg") is not None:
+        return "postgresql+asyncpg"
+    if importlib.util.find_spec("psycopg") is not None:
+        return "postgresql+psycopg"
+    return "postgresql+asyncpg"
 
 # Коллбеки подсистемы кеша. Привязываются из `pyferro2.cache.manager` через `set_cache_hooks`
 # (прямой импорт здесь невозможен из-за циклической зависимости), поэтому SQL-хуки не делают import.
@@ -130,11 +158,12 @@ class Database:
 
     __slots__ = ("url", "engine", "session_factory")
 
-    def __init__(self, url: str = DEFAULT_DB_URL, **engine_kwargs: Any) -> None:
-        self.url: str = url
-        self.engine: AsyncEngine = create_async_engine(url, **engine_kwargs)
+    def __init__(self, url: str | None = None, **engine_kwargs: Any) -> None:
+        resolved_url = resolve_db_url(url)
+        self.url: str = resolved_url
+        self.engine: AsyncEngine = create_async_engine(resolved_url, **engine_kwargs)
 
-        if url.startswith("sqlite"):
+        if resolved_url.startswith("sqlite"):
             @event.listens_for(self.engine.sync_engine, "connect")
             def _configure_sqlite_pragmas(dbapi_connection: Any, _connection_record: Any) -> None:
                 cursor = dbapi_connection.cursor()

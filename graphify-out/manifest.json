@@ -96,9 +96,9 @@
     "semantic_hash": ""
   },
   "pyproject.toml": {
-    "mtime": 1796183393.8638654,
-    "seen": 1796277924.5250788,
-    "ast_hash": "c35f38d90f4bcc67a95bbf9205b0cf90",
+    "mtime": 1796277924.704234,
+    "seen": 1796443738.5945663,
+    "ast_hash": "57a234681622332baf44bfdbbed1044e",
     "semantic_hash": ""
   },
   "release.py": {
@@ -240,15 +240,15 @@
     "semantic_hash": ""
   },
   "src/pyferro2/__init__.py": {
-    "mtime": 1796183395.075888,
-    "seen": 1796277924.5250812,
-    "ast_hash": "1c60ac75fff0a832ed7c5cd9e9893b64",
+    "mtime": 1796277924.7002337,
+    "seen": 1796443738.5945697,
+    "ast_hash": "5f5a66a54b93c6f62b0fa4bec2488bbc",
     "semantic_hash": ""
   },
   "src/pyferro2/__main__.py": {
-    "mtime": 1792942323.5944812,
-    "seen": 1793347829.5875223,
-    "ast_hash": "207a852e455b6f65408af29d840fb4e4",
+    "mtime": 1796443388.9720156,
+    "seen": 1796443738.594571,
+    "ast_hash": "63b52164742d33101165df4ff6116e8d",
     "semantic_hash": ""
   },
   "src/pyferro2/auth/__init__.py": {
@@ -330,9 +330,9 @@
     "semantic_hash": ""
   },
   "src/pyferro2/db/__init__.py": {
-    "mtime": 1792953387.0512345,
-    "seen": 1793347829.5875366,
-    "ast_hash": "c4f4fd74ecfbc940e9697bc430a7414c",
+    "mtime": 1796443336.8144445,
+    "seen": 1796443738.5945928,
+    "ast_hash": "589b31c771b158e764df3ddf21ac06b1",
     "semantic_hash": ""
   },
   "src/pyferro2/db/base.py": {
@@ -342,9 +342,9 @@
     "semantic_hash": ""
   },
   "src/pyferro2/db/engine.py": {
-    "mtime": 1796274304.2560117,
-    "seen": 1796277924.5251064,
-    "ast_hash": "c54520f322d9f22038fdbc1dbcd08624",
+    "mtime": 1796443336.7384424,
+    "seen": 1796443738.594595,
+    "ast_hash": "7cbb20f6a43c7a1d7819db2e03c1813f",
     "semantic_hash": ""
   },
   "src/pyferro2/db/pagination.py": {
@@ -384,8 +384,8 @@
     "semantic_hash": ""
   },
   "src/pyferro2/help/help_data.json": {
-    "mtime": 1796277908.443783,
-    "seen": 1796277924.5251155,
+    "mtime": 1796443722.3397374,
+    "seen": 1796443738.594606,
     "ast_hash": "83101dabefedd227e7ec47bfc4ad4215",
     "semantic_hash": ""
   },
@@ -402,15 +402,15 @@
     "semantic_hash": ""
   },
   "src/pyferro2/migrations/migration_v2_0_0.py": {
-    "mtime": 1792945049.1173582,
-    "seen": 1793347829.5875492,
-    "ast_hash": "213bf39ca826a09d59a1bba9278d2259",
+    "mtime": 1796443365.5232959,
+    "seen": 1796443738.5946107,
+    "ast_hash": "2056713659949102eeb1387bf58a94f7",
     "semantic_hash": ""
   },
   "src/pyferro2/migrations/migration_v2_1_0.py": {
-    "mtime": 1793016230.3271644,
-    "seen": 1793347829.5875502,
-    "ast_hash": "1e6c9919b0d794665ac93083eb350dd5",
+    "mtime": 1796443365.6072984,
+    "seen": 1796443738.5946116,
+    "ast_hash": "dfa9a9d1b2a8ee07bb8b0b1be7039212",
     "semantic_hash": ""
   },
   "src/pyferro2/rpc/__init__.py": {
@@ -504,9 +504,9 @@
     "semantic_hash": ""
   },
   "src/pyferro2/server/app.py": {
-    "mtime": 1796277685.3975954,
-    "seen": 1796277924.5251553,
-    "ast_hash": "d3bd83ad465620352492b200b3f9115e",
+    "mtime": 1796443388.8960133,
+    "seen": 1796443738.5946457,
+    "ast_hash": "dee69cc01b0298711908cca12823957c",
     "semantic_hash": ""
   },
   "src/pyferro2/server/auth_rpc.py": {
@@ -570,9 +570,9 @@
     "semantic_hash": ""
   },
   "src/pyferro2/migrations/migration_v2_2_0.py": {
-    "mtime": 1793955889.9426239,
-    "seen": 1793955919.339861,
-    "ast_hash": "7283499bb0f0889dbe35a9e9fad735e8",
+    "mtime": 1796443365.7033014,
+    "seen": 1796443738.5946128,
+    "ast_hash": "1eacc7f0b860bc941f55b32c7067ddfa",
     "semantic_hash": ""
   },
   "src/pyferro2/oauth/__init__.py": {
@@ -654,9 +654,9 @@
     "semantic_hash": ""
   },
   "src/pyferro2/migrations/migration_v2_3_0.py": {
-    "mtime": 1794299913.3378286,
-    "seen": 1794334813.969298,
-    "ast_hash": "4172502d7e7ea1a8aa7143cced4d02a9",
+    "mtime": 1796443365.791304,
+    "seen": 1796443738.594614,
+    "ast_hash": "a0ee1361a16d2ec5be98aa68c5bf175c",
     "semantic_hash": ""
   },
   "tests/cache/test_cache_and_offline.py": {
@@ -672,15 +672,15 @@
     "semantic_hash": ""
   },
   "src/pyferro2/migrations/migration_v2_4_0.py": {
-    "mtime": 1796274864.3954356,
-    "seen": 1796277924.5251245,
-    "ast_hash": "ffbbaaaabaad6e464d6067edd2f908a9",
+    "mtime": 1796443365.8753066,
+    "seen": 1796443738.594615,
+    "ast_hash": "2319d4ebc4b4ac6b371f26e001924234",
     "semantic_hash": ""
   },
   "src/pyferro2/migrations/runner.py": {
-    "mtime": 1796274864.3314338,
-    "seen": 1796277924.525126,
-    "ast_hash": "4fa1f02bb5ae5dc285e543323e9fe506",
+    "mtime": 1796443365.9673095,
+    "seen": 1796443738.5946162,
+    "ast_hash": "c4e4c2645ae52879733c34ba56fc2aff",
     "semantic_hash": ""
   },
   "src/pyferro2/rpc/contract.py": {
@@ -690,9 +690,9 @@
     "semantic_hash": ""
   },
   "tests/migrations/test_migration_runner.py": {
-    "mtime": 1796274885.348013,
-    "seen": 1796277924.525167,
-    "ast_hash": "57c5add55a2970253c8a4579cd4bf44c",
+    "mtime": 1796443437.3215597,
+    "seen": 1796443738.594658,
+    "ast_hash": "1260b43fa11424370cab755fc76b6976",
     "semantic_hash": ""
   },
   "tests/rpc/test_rpc_contract.py": {
@@ -744,9 +744,9 @@
     "semantic_hash": ""
   },
   "docs/v2_4/migrate_app_v2_3_x_to_v2_4_0.md": {
-    "mtime": 1796276022.0395472,
-    "seen": 1796277924.525192,
-    "ast_hash": "c707fecf36bbd298ddf8ce8b37b50202",
+    "mtime": 1796443399.7323525,
+    "seen": 1796443738.5946832,
+    "ast_hash": "99b7b0fe2005841e3fbf625571750148",
     "semantic_hash": ""
   },
   "docs/v2_4/protocol_stream_end.md": {
