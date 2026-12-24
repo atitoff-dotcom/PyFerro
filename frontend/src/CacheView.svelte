@@ -25,6 +25,7 @@
     WifiOff,
     RefreshCw,
     CheckCircle2,
+    Lock,
   } from "@lucide/svelte";
 
   let { onnotify = () => {}, ondirtychange = () => {} } = $props();
@@ -33,6 +34,7 @@
   let isSaving = $state(false);
   let isPurging = $state(false);
   let showPurgeModal = $state(false);
+  let policyLocked = $state(false);
 
   let config = $state({
     enabled: true,
@@ -98,6 +100,7 @@
     isLoading = true;
     try {
       const res = await rpc.call("cache.get_settings");
+      policyLocked = Boolean(res?.policy_locked);
       if (res && res.config) {
         config = { ...res.config };
       }
@@ -116,6 +119,7 @@
   }
 
   async function saveSettings() {
+    if (policyLocked) return;
     isSaving = true;
     try {
       const rulesPayload = methodsList.map((m) => ({
@@ -150,6 +154,7 @@
   }
 
   async function confirmPurgeAll() {
+    if (policyLocked) return;
     isPurging = true;
     try {
       const res = await rpc.call("cache.purge_all");
@@ -259,7 +264,7 @@
         variant="danger"
         size="sm"
         onclick={() => (showPurgeModal = true)}
-        disabled={isLoading || isPurging}
+        disabled={policyLocked || isLoading || isPurging}
       >
         <Trash2 size={14} />
         <span>Сбросить кеш (v{config.cache_epoch})</span>
@@ -281,7 +286,7 @@
         variant="primary"
         size="sm"
         onclick={saveSettings}
-        disabled={!hasUnsavedChanges || isSaving}
+        disabled={policyLocked || !hasUnsavedChanges || isSaving}
       >
         <Save size={14} />
         <span>{isSaving ? "Сохранение..." : "Сохранить политику"}</span>
@@ -326,9 +331,23 @@
 
   <!-- Глобальные параметры IndexedDB и сети -->
   <Card>
+    {#if policyLocked}
+      <div class="flex items-start gap-2 p-3 mb-3 rounded border border-warning bg-warning-subtle/40 text-warning text-xs">
+        <Lock size={15} class="shrink-0 mt-0.5" />
+        <span>
+          Отключено политикой приложения (<code>enable_cache=False</code>). Включение и сохранение политики кеширования через панель управления заблокировано.
+        </span>
+      </div>
+    {/if}
     <div class="flex flex-wrap items-center justify-between gap-4 pb-3 mb-3 border-b border-border-subtle">
       <div class="flex items-center gap-3">
-        <Toggle bind:checked={config.enabled} />
+        <Toggle
+          checked={config.enabled && !policyLocked}
+          disabled={policyLocked}
+          onchange={(val) => {
+            if (!policyLocked) config.enabled = val;
+          }}
+        />
         <div>
           <div class="font-bold text-sm text-text-bright">Включить подсистему кеширования и Offline-First</div>
           <div class="text-xs text-muted">
@@ -336,9 +355,16 @@
           </div>
         </div>
       </div>
-      <Badge variant={config.enabled ? "success" : "default"}>
-        {config.enabled ? "Активно" : "Выключено"}
-      </Badge>
+      {#if policyLocked}
+        <Badge variant="warning">
+          <Lock size={11} />
+          <span>Заблокировано политикой</span>
+        </Badge>
+      {:else}
+        <Badge variant={config.enabled ? "success" : "default"}>
+          {config.enabled ? "Активно" : "Выключено"}
+        </Badge>
+      {/if}
     </div>
 
     <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">

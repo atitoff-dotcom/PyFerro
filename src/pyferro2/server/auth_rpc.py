@@ -7,10 +7,11 @@
 
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pyferro2.auth.models import User
+from pyferro2.auth.passwords import DUMMY_PASSWORD_HASH, verify_password_async
 from pyferro2.core.session import Session
 from pyferro2.core.session_data import SessionData
 from pyferro2.rpc.errors import ForbiddenError, UnauthorizedError
@@ -49,7 +50,12 @@ def register_auth_rpc(router: RpcRouter, token_manager: TokenManager) -> None:
             stmt = select(User).where(User.username == username)
             user = (await db.execute(stmt)).scalar_one_or_none()
 
-            if user is None or not user.check_password(password):
+            if user is None:
+                # Фиктивная проверка scrypt защищает от timing side-channel (enumeration пользователей)
+                await verify_password_async(password, DUMMY_PASSWORD_HASH)
+                raise UnauthorizedError("Неверный логин или пароль")
+
+            if not await verify_password_async(password, user.password_hash):
                 raise UnauthorizedError("Неверный логин или пароль")
 
             if not user.is_active:
@@ -58,7 +64,10 @@ def register_auth_rpc(router: RpcRouter, token_manager: TokenManager) -> None:
             session_data = user.to_session_data()
             session.authenticate(session_data)
 
-            token = token_manager.issue_token(session_data)
+            token = token_manager.issue_token(
+                session_data,
+                token_version=user.token_version,
+            )
             return {
                 "token": token,
                 "user": serialize_session_data(session_data),
@@ -67,11 +76,27 @@ def register_auth_rpc(router: RpcRouter, token_manager: TokenManager) -> None:
         @router.rpc_method(public=True)
         async def logout(
             session: Session,
+            db: AsyncSession,
             token: str | None = None,
         ) -> dict[str, Any]:
             if token:
-                token_manager.revoke_token(token)
+                payload = token_manager.decode_token_payload(token, verify_exp=False)
+                if payload is not None:
+                    tok_uid = payload.get("user_id")
+                    if (
+                        not session.data.is_guest
+                        and not session.data.is_admin
+                        and tok_uid != session.data.user_id
+                    ):
+                        raise ForbiddenError("Нельзя отозвать чужой токен")
+                    await token_manager.revoke_token_async(token, db=db)
             elif not session.data.is_guest and session.data.user_id is not None:
+                await db.execute(
+                    update(User)
+                    .where(User.id == session.data.user_id)
+                    .values(token_version=User.token_version + 1)
+                )
+                await db.commit()
                 token_manager.revoke_user(session.data.user_id)
 
             session.reset_to_guest()

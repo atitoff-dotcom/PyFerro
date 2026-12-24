@@ -18,13 +18,17 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime
+from decimal import Decimal
+import logging
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pyferro2.auth.models import Role, RolePermission, User
-from pyferro2.core.constants import GUEST_ROLE, admRole
+from pyferro2.cache.manager import cache_manager
+from pyferro2.core.constants import ADM_SECTION_ROLES, GUEST_ROLE, admRole
 from pyferro2.core.session_data import SessionData
 from pyferro2.crud.spec import ModelSpec, compile_model_spec
 from pyferro2.db.base import Base
@@ -41,8 +45,22 @@ from pyferro2.seo.sitemap import invalidate_sitemap_cache
 if TYPE_CHECKING:
     from pyferro2.rpc.router import RpcRouter
 
+logger = logging.getLogger(__name__)
+
 DisconnectUserCallback = Callable[[int], Awaitable[None]]
 GuestPermissionsCallback = Callable[[frozenset[str]], None]
+
+
+def _is_privileged_role(role_name: str) -> bool:
+    return (
+        role_name == admRole.admin.value
+        or role_name in ADM_SECTION_ROLES
+        or role_name.startswith("adm_")
+    )
+
+
+def _user_is_super_admin(user: User) -> bool:
+    return any(r.name == admRole.admin.value for r in user.roles)
 
 
 def _serialize_instance(instance: Base, spec: ModelSpec) -> dict[str, Any]:
@@ -52,6 +70,8 @@ def _serialize_instance(instance: Base, spec: ModelSpec) -> dict[str, Any]:
         val = getattr(instance, field_name, None)
         if isinstance(val, datetime):
             out[field_name] = val.isoformat()
+        elif isinstance(val, Decimal):
+            out[field_name] = str(val)
         else:
             out[field_name] = val
     if spec.model_cls is User:
@@ -413,9 +433,16 @@ class CrudEngine:
             instance = spec.model_cls(**clean_kwargs)
             db.add(instance)
             await db.commit()
+        except IntegrityError as exc:
+            await db.rollback()
+            logger.exception("IntegrityError creating record %s", spec.name)
+            raise InvalidParamsError(
+                f"Нарушение уникальности или целостности данных при создании {spec.name}"
+            ) from exc
         except Exception as exc:
             await db.rollback()
-            raise InvalidParamsError(f"Ошибка создания записи {spec.name}: {exc}") from exc
+            logger.exception("Failed to create record %s", spec.name)
+            raise InvalidParamsError(f"Ошибка создания записи {spec.name}") from exc
 
         clear_seo_cache()
         invalidate_sitemap_cache()
@@ -429,7 +456,7 @@ class CrudEngine:
         record_id: int,
         data: dict[str, Any],
     ) -> dict[str, Any]:
-        """Обновляет запись по `id` (защищая `readonly`-поля и системные роли `is_system=True`)."""
+        """Обновляет запись по `id` (защищая `readonly`-поля, супер-админов и системные роли)."""
         spec = self.get_spec(model_name)
         mode = self._check_access_mode(spec, session_data, spec.perm_update, spec.perm_update_own)
 
@@ -445,6 +472,9 @@ class CrudEngine:
         if mode == "own" and getattr(instance, "creator_id", None) != session_data.user_id:
             raise ForbiddenError("Нет прав на редактирование чужой записи")
 
+        if isinstance(instance, User) and not session_data.is_admin and _user_is_super_admin(instance):
+            raise ForbiddenError("Только главный администратор может изменять учетную запись администратора")
+
         # Явная защита системных ролей при попытке смены имени через CRUD
         if isinstance(instance, Role) and instance.is_system:
             if "name" in data and data["name"] != instance.name:
@@ -456,21 +486,37 @@ class CrudEngine:
                 f"Поля только для чтения нельзя изменять: {', '.join(sorted(readonly_attempted))}"
             )
 
+        was_active = instance.is_active if isinstance(instance, User) else None
+        old_pw_hash = instance.password_hash if isinstance(instance, User) else None
+
         for k, v in data.items():
             if k in spec.writable_fields:
                 setattr(instance, k, v)
+
+        should_revoke_user = False
+        if isinstance(instance, User):
+            if (was_active and not instance.is_active) or (old_pw_hash != instance.password_hash):
+                instance.token_version = int(instance.token_version or 1) + 1
+                should_revoke_user = True
 
         try:
             await db.commit()
         except ValueError as exc:
             await db.rollback()
             raise ForbiddenError(str(exc)) from exc
+        except IntegrityError as exc:
+            await db.rollback()
+            logger.exception("IntegrityError updating record %s#%s", spec.name, record_id)
+            raise InvalidParamsError(
+                f"Нарушение уникальности или целостности данных при обновлении {spec.name}"
+            ) from exc
         except Exception as exc:
             await db.rollback()
-            raise InvalidParamsError(f"Ошибка обновления записи {spec.name}: {exc}") from exc
+            logger.exception("Failed to update record %s#%s", spec.name, record_id)
+            raise InvalidParamsError(f"Ошибка обновления записи {spec.name}") from exc
 
-        # Если пользователя деактивировали (is_active=False) — сразу отключаем его активные сессии
-        if isinstance(instance, User) and not instance.is_active and self._on_disconnect_user:
+        # Если пользователя деактивировали или сменили пароль — отзываем токены и отключаем сессии
+        if isinstance(instance, User) and should_revoke_user and self._on_disconnect_user:
             await self._on_disconnect_user(instance.id)
 
         clear_seo_cache()
@@ -484,7 +530,7 @@ class CrudEngine:
         model_name: str,
         record_id: int,
     ) -> dict[str, Any]:
-        """Удаляет запись по `id` (блокируя удаление системных ролей `is_system=True`)."""
+        """Удаляет запись по `id` (запрещая удаление системных ролей и супер-админов не-админами)."""
         spec = self.get_spec(model_name)
         mode = self._check_access_mode(spec, session_data, spec.perm_delete, spec.perm_delete_own)
 
@@ -496,6 +542,9 @@ class CrudEngine:
 
         if mode == "own" and getattr(instance, "creator_id", None) != session_data.user_id:
             raise ForbiddenError("Нет прав на удаление чужой записи")
+
+        if isinstance(instance, User) and not session_data.is_admin and _user_is_super_admin(instance):
+            raise ForbiddenError("Только главный администратор может удалять учетную запись администратора")
 
         if isinstance(instance, Role) and instance.is_system:
             raise ForbiddenError(f"Запрещено удалять системную роль '{instance.name}'")
@@ -521,12 +570,16 @@ class CrudEngine:
         db: AsyncSession,
         role_name: str,
         permissions: Iterable[str],
+        *,
+        actor: SessionData | None = None,
     ) -> dict[str, Any]:
         """
         Устанавливает полный набор разрешений для указанной роли (включая `guest` и `user`).
-        После сохранения инициирует корректный дисконнект всех пользователей с этой ролью,
-        чтобы они переподключились с новыми правами.
+        Не-`admin` запрещено менять права системной роли `admin`.
         """
+        if actor is not None and not actor.is_admin and role_name == admRole.admin.value:
+            raise ForbiddenError("Только главный администратор может изменять права системной роли 'admin'")
+
         role = (
             await db.execute(select(Role).where(Role.name == role_name))
         ).scalar_one_or_none()
@@ -537,19 +590,25 @@ class CrudEngine:
         role.role_permissions.clear()
         await db.flush()
         role.role_permissions = [RolePermission(permission=p) for p in clean_perms]
+
+        stmt = select(User).join(User.roles).where(Role.id == role.id)
+        affected_users = list((await db.execute(stmt)).scalars().all())
+        for u in affected_users:
+            u.token_version = int(u.token_version or 1) + 1
+
         await db.commit()
         new_perm_set = frozenset(clean_perms)
         if role.name == GUEST_ROLE and self._on_guest_permissions_updated is not None:
             self._on_guest_permissions_updated(new_perm_set)
 
+        cache_manager.clear_l1()
         clear_seo_cache()
         invalidate_sitemap_cache()
 
-        if self._on_disconnect_user is not None:
-            stmt = select(User.id).join(User.roles).where(Role.id == role.id)
-            affected_user_ids = (await db.execute(stmt)).scalars().all()
-            for uid in affected_user_ids:
-                await self._on_disconnect_user(uid)
+        for u in affected_users:
+            cache_manager.invalidate_user(u.id)
+            if self._on_disconnect_user is not None:
+                await self._on_disconnect_user(u.id)
 
         return {
             "role": role.name,
@@ -562,10 +621,12 @@ class CrudEngine:
         db: AsyncSession,
         user_id: int,
         role_names: Iterable[str],
+        *,
+        actor: SessionData | None = None,
     ) -> dict[str, Any]:
         """
-        Назначает пользователю указанный список ролей (включая `admin` или `adm_*`)
-        и выполняет корректный дисконнект его активных сессий для обновления прав.
+        Назначает пользователю указанный список ролей (назначать/снимать `admin` или `adm_*` может только `admin`),
+        увеличивает `token_version` и выполняет дисконнект активных сессий пользователя.
         """
         user = (
             await db.execute(select(User).where(User.id == user_id))
@@ -574,6 +635,17 @@ class CrudEngine:
             raise RpcError(f"Пользователь id={user_id} не найден", code=-32004)
 
         requested_names = {str(r).strip() for r in role_names if str(r).strip()}
+
+        if actor is not None and not actor.is_admin:
+            if _user_is_super_admin(user):
+                raise ForbiddenError("Только главный администратор может изменять роли администратора")
+            current_priv = {r.name for r in user.roles if _is_privileged_role(r.name)}
+            target_priv = {r for r in requested_names if _is_privileged_role(r)}
+            if current_priv != target_priv:
+                raise ForbiddenError(
+                    "Только главный администратор может назначать или снимать административные роли"
+                )
+
         if requested_names:
             roles = list(
                 (await db.execute(select(Role).where(Role.name.in_(requested_names)))).scalars().all()
@@ -586,8 +658,10 @@ class CrudEngine:
             roles = []
 
         user.roles = roles
+        user.token_version = int(user.token_version or 1) + 1
         await db.commit()
 
+        cache_manager.invalidate_user(user.id)
         if self._on_disconnect_user is not None:
             await self._on_disconnect_user(user.id)
 

@@ -33,7 +33,7 @@
             {
                 "name": "💀 Granian",
                 "terminalName": "Kill Granian",
-                "command": "killall -9 granian",
+                "command": "pkill -9 -f granian",
                 "color": "#FFFF84",
                 "singleInstance": true
             }

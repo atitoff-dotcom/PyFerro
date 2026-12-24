@@ -1,15 +1,8 @@
 """
 Двухфазный координатор потоковой загрузки и хранения файлов (`FileStorage`).
-
-Жизненный цикл загрузки (Two-Phase Commit):
-1. `init_upload(creator_id)` — выделяет временную директорию `<tmp_root>/<folder_hash>`.
-2. `receive_stream(...)` — принимает поток байтов из HTTP, пишет чанками на диск
-   (потребление RAM = O(1)) с контролем таймаута чтения чанков (защита от Slowloris)
-   и параллельно вычисляет контрольную сумму SHA-256.
-3. `commit_upload(...)` — атомарно переносит файлы в постоянное хранилище (`os.replace`)
-   и создает записи `StoredFile` в базе данных.
-4. `rollback_upload(...)` — удаляет временную директорию при отмене или ошибке.
 """
+
+from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
@@ -20,7 +13,8 @@ from pathlib import Path
 import re
 import secrets
 import shutil
-from typing import Any
+import time
+from typing import Any, Protocol
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,6 +25,8 @@ from pyferro2.files.models import StoredFile
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._\-А-Яа-яЁё]")
 DEFAULT_MAX_FILE_SIZE = 250 * 1024 * 1024  # 250 МБ
 DEFAULT_CHUNK_TIMEOUT = 15.0  # 15 секунд между чанками (защита от Slowloris)
+DEFAULT_TX_TTL_SECONDS = 1800  # 30 минут
+DEFAULT_MAX_ACTIVE_TX_PER_USER = 16
 
 
 class FileMaxSizeExceededError(ValueError):
@@ -56,6 +52,52 @@ class UploadTransaction:
     creator_id: int | None
     tmp_dir: Path
     files: dict[str, dict[str, Any]] = field(default_factory=dict)
+    created_at: float = field(default_factory=time.time)
+
+
+class UploadTransactionStore(Protocol):
+    """Контракт хранилища активных транзакций загрузки файлов."""
+
+    def put(self, tx: UploadTransaction) -> None: ...
+    def get(self, folder_hash: str) -> UploadTransaction | None: ...
+    def pop(self, folder_hash: str) -> UploadTransaction | None: ...
+    def count_for_user(self, creator_id: int | None) -> int: ...
+    def sweep_expired(self, ttl_seconds: float, now: float | None = None) -> list[UploadTransaction]: ...
+
+
+class InMemoryUploadTransactionStore:
+    """In-memory хранилище транзакций загрузки (для `workers=1` / SQLite / тестов)."""
+
+    __slots__ = ("_transactions",)
+
+    def __init__(self) -> None:
+        self._transactions: dict[str, UploadTransaction] = {}
+
+    def put(self, tx: UploadTransaction) -> None:
+        self._transactions[tx.folder_hash] = tx
+
+    def get(self, folder_hash: str) -> UploadTransaction | None:
+        return self._transactions.get(folder_hash)
+
+    def pop(self, folder_hash: str) -> UploadTransaction | None:
+        return self._transactions.pop(folder_hash, None)
+
+    def count_for_user(self, creator_id: int | None) -> int:
+        return sum(1 for tx in self._transactions.values() if tx.creator_id == creator_id)
+
+    def sweep_expired(self, ttl_seconds: float, now: float | None = None) -> list[UploadTransaction]:
+        if ttl_seconds <= 0:
+            return []
+        ts = time.time() if now is None else now
+        expired_hashes = [
+            fh for fh, tx in self._transactions.items() if ts - tx.created_at >= ttl_seconds
+        ]
+        removed: list[UploadTransaction] = []
+        for fh in expired_hashes:
+            tx = self._transactions.pop(fh, None)
+            if tx is not None:
+                removed.append(tx)
+        return removed
 
 
 class FileStorage:
@@ -70,6 +112,11 @@ class FileStorage:
         "max_file_size",
         "chunk_timeout",
         "nginx_internal_prefix",
+        "tx_ttl_seconds",
+        "max_active_tx_per_user",
+        "default_file_public",
+        "max_file_token_ttl",
+        "tx_store",
         "_transactions",
     )
 
@@ -80,22 +127,64 @@ class FileStorage:
         max_file_size: int = DEFAULT_MAX_FILE_SIZE,
         nginx_internal_prefix: str | None = None,
         chunk_timeout: float = DEFAULT_CHUNK_TIMEOUT,
+        *,
+        tx_store: UploadTransactionStore | None = None,
+        tx_ttl_seconds: int = DEFAULT_TX_TTL_SECONDS,
+        max_active_tx_per_user: int = DEFAULT_MAX_ACTIVE_TX_PER_USER,
+        default_file_public: bool = True,
+        max_file_token_ttl: int = 3600,
     ) -> None:
         self.storage_dir: Path = Path(storage_dir)
         self.tmp_root: Path = Path(tmp_root)
         self.max_file_size: int = max_file_size
         self.chunk_timeout: float = chunk_timeout
-        # Если задан (например, "/_internal_files"), сервер отдает заголовок X-Accel-Redirect для Nginx
         self.nginx_internal_prefix: str | None = (
             nginx_internal_prefix.rstrip("/") if nginx_internal_prefix else None
         )
-        self._transactions: dict[str, UploadTransaction] = {}
+        self.tx_ttl_seconds: int = int(tx_ttl_seconds)
+        self.max_active_tx_per_user: int = int(max_active_tx_per_user)
+        self.default_file_public: bool = bool(default_file_public)
+        self.max_file_token_ttl: int = int(max_file_token_ttl)
+
+        if tx_store is None:
+            default_store = InMemoryUploadTransactionStore()
+            self.tx_store: UploadTransactionStore = default_store
+            self._transactions: dict[str, UploadTransaction] = default_store._transactions
+        else:
+            self.tx_store = tx_store
+            self._transactions = getattr(tx_store, "_transactions", {})
 
         self.storage_dir.mkdir(parents=True, exist_ok=True)
         self.tmp_root.mkdir(parents=True, exist_ok=True)
 
+    def sweep_expired_transactions(self, now: float | None = None) -> int:
+        """Удаляет просроченные транзакции загрузки и их временные каталоги."""
+        expired = self.tx_store.sweep_expired(self.tx_ttl_seconds, now=now)
+        for tx in expired:
+            self._cleanup_dir(tx.tmp_dir)
+        return len(expired)
+
+    async def sweep_expired_transactions_async(self, now: float | None = None) -> int:
+        """Асинхронная очистка просроченных транзакций (поддерживает PostgresUploadTxStore)."""
+        sweep_async = getattr(self.tx_store, "sweep_expired_async", None)
+        if sweep_async is not None:
+            expired = await sweep_async(self.tx_ttl_seconds, now=now)
+            for tx in expired:
+                self._cleanup_dir(tx.tmp_dir)
+            return len(expired)
+        return self.sweep_expired_transactions(now=now)
+
     def init_upload(self, creator_id: int | None) -> UploadTransaction:
         """Создает новую транзакцию загрузки и выделяет временную папку."""
+        self.sweep_expired_transactions()
+        if (
+            self.max_active_tx_per_user > 0
+            and self.tx_store.count_for_user(creator_id) >= self.max_active_tx_per_user
+        ):
+            raise ValueError(
+                f"Превышен лимит активных транзакций загрузки ({self.max_active_tx_per_user})"
+            )
+
         folder_hash = secrets.token_hex(16)
         tmp_dir = self.tmp_root / folder_hash
         tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -105,12 +194,59 @@ class FileStorage:
             creator_id=creator_id,
             tmp_dir=tmp_dir,
         )
-        self._transactions[folder_hash] = tx
+        self.tx_store.put(tx)
+        return tx
+
+    async def init_upload_async(self, creator_id: int | None) -> UploadTransaction:
+        """Асинхронно создает транзакцию загрузки (поддерживает PostgresUploadTxStore)."""
+        await self.sweep_expired_transactions_async()
+        count_async = getattr(self.tx_store, "count_for_user_async", None)
+        active = await count_async(creator_id) if count_async is not None else self.tx_store.count_for_user(creator_id)
+        if self.max_active_tx_per_user > 0 and active >= self.max_active_tx_per_user:
+            raise ValueError(
+                f"Превышен лимит активных транзакций загрузки ({self.max_active_tx_per_user})"
+            )
+
+        folder_hash = secrets.token_hex(16)
+        tmp_dir = self.tmp_root / folder_hash
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        tx = UploadTransaction(
+            folder_hash=folder_hash,
+            creator_id=creator_id,
+            tmp_dir=tmp_dir,
+        )
+        put_async = getattr(self.tx_store, "put_async", None)
+        if put_async is not None:
+            await put_async(tx)
+        else:
+            self.tx_store.put(tx)
         return tx
 
     def get_transaction(self, folder_hash: str) -> UploadTransaction | None:
         """Возвращает активную транзакцию по `folder_hash`."""
-        return self._transactions.get(folder_hash)
+        tx = self.tx_store.get(folder_hash)
+        if tx is not None and self.tx_ttl_seconds > 0:
+            if time.time() - tx.created_at >= self.tx_ttl_seconds:
+                self.tx_store.pop(folder_hash)
+                self._cleanup_dir(tx.tmp_dir)
+                return None
+        return tx
+
+    async def get_transaction_async(self, folder_hash: str) -> UploadTransaction | None:
+        """Асинхронно возвращает активную транзакцию (поддерживает PostgresUploadTxStore)."""
+        get_async = getattr(self.tx_store, "get_async", None)
+        tx = await get_async(folder_hash) if get_async is not None else self.tx_store.get(folder_hash)
+        if tx is not None and self.tx_ttl_seconds > 0:
+            if time.time() - tx.created_at >= self.tx_ttl_seconds:
+                pop_async = getattr(self.tx_store, "pop_async", None)
+                if pop_async is not None:
+                    await pop_async(folder_hash)
+                else:
+                    self.tx_store.pop(folder_hash)
+                self._cleanup_dir(tx.tmp_dir)
+                return None
+        return tx
 
     async def receive_stream(
         self,
@@ -123,10 +259,11 @@ class FileStorage:
         Принимает поток чанков файла, записывает на диск в O(1) RAM и считает SHA-256.
         Контролирует таймаут чтения между чанками (`chunk_timeout`) и лимит размера (`max_file_size`).
         """
-        tx = self._transactions.get(folder_hash)
+        tx = await self.get_transaction_async(folder_hash)
         if tx is None:
             raise ValueError(f"Транзакция загрузки '{folder_hash}' не найдена или уже закрыта")
 
+        tx.tmp_dir.mkdir(parents=True, exist_ok=True)
         safe_name = sanitize_filename(raw_filename)
         dest_path = tx.tmp_dir / safe_name
 
@@ -171,6 +308,11 @@ class FileStorage:
             "sha256": hasher.hexdigest(),
         }
         tx.files[safe_name] = file_info
+        put_async = getattr(self.tx_store, "put_async", None)
+        if put_async is not None:
+            await put_async(tx)
+        else:
+            self.tx_store.put(tx)
         return file_info
 
     async def commit_upload(
@@ -178,19 +320,26 @@ class FileStorage:
         db: AsyncSession,
         folder_hash: str,
         creator_id: int | None,
-        is_public: bool = True,
+        is_public: bool | None = None,
     ) -> list[StoredFile]:
         """
-        Фиксирует транзакцию: переносит файлы в постоянное хранилище и сохраняет записи в БД.
+        Фиксирует транзакцию: сначала проверяет владельца (НЕ удаляя чужую транзакцию),
+        затем переносит файлы в постоянное хранилище и сохраняет записи в БД.
         """
-        tx = self._transactions.pop(folder_hash, None)
+        tx = await self.get_transaction_async(folder_hash)
         if tx is None:
             raise ValueError(f"Транзакция загрузки '{folder_hash}' не найдена")
 
         if tx.creator_id is not None and creator_id != tx.creator_id:
-            self._cleanup_dir(tx.tmp_dir)
             raise PermissionError("Только инициатор транзакции может подтвердить загрузку")
 
+        pop_async = getattr(self.tx_store, "pop_async", None)
+        popped = await pop_async(folder_hash) if pop_async is not None else self.tx_store.pop(folder_hash)
+        if popped is None:
+            raise ValueError(f"Транзакция загрузки '{folder_hash}' не найдена")
+        tx = popped
+
+        effective_public = self.default_file_public if is_public is None else bool(is_public)
         final_dir = self.storage_dir / folder_hash
         final_dir.mkdir(parents=True, exist_ok=True)
 
@@ -212,7 +361,7 @@ class FileStorage:
                 size=info["size"],
                 mime_type=info["mime_type"],
                 sha256=info["sha256"],
-                is_public=is_public,
+                is_public=effective_public,
             )
             db.add(record)
             saved_records.append(record)
@@ -223,7 +372,16 @@ class FileStorage:
 
     def rollback_upload(self, folder_hash: str) -> bool:
         """Отменяет транзакцию загрузки и удаляет временные файлы."""
-        tx = self._transactions.pop(folder_hash, None)
+        tx = self.tx_store.pop(folder_hash)
+        if tx is None:
+            return False
+        self._cleanup_dir(tx.tmp_dir)
+        return True
+
+    async def rollback_upload_async(self, folder_hash: str) -> bool:
+        """Асинхронно отменяет транзакцию загрузки (поддерживает PostgresUploadTxStore)."""
+        pop_async = getattr(self.tx_store, "pop_async", None)
+        tx = await pop_async(folder_hash) if pop_async is not None else self.tx_store.pop(folder_hash)
         if tx is None:
             return False
         self._cleanup_dir(tx.tmp_dir)

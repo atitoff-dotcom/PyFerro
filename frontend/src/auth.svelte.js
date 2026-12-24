@@ -30,13 +30,27 @@ export function hasAdminSection(section) {
 export async function refreshSession() {
   authState.loading = true;
   try {
-    const me = await rpc.call("auth.me");
-    authState.userId = me.user_id;
-    authState.username = me.username || "guest";
-    authState.roles = me.roles || [];
-    authState.isAdmin = Boolean(me.is_admin);
-    rpc.connect();
+    let me = await rpc.call("auth.me");
+    if ((!me || !me.user_id) && rpc.isRefreshTokensEnabled()) {
+      const refreshed = await rpc.refreshAccessToken();
+      if (refreshed && refreshed.token) {
+        me = refreshed.user || (await rpc.call("auth.me"));
+      }
+    }
+    authState.userId = me?.user_id ?? null;
+    authState.username = me?.username || "guest";
+    authState.roles = me?.roles || [];
+    authState.isAdmin = Boolean(me?.is_admin);
+    if (authState.userId) {
+      if (rpc.isRefreshTokensEnabled()) {
+        rpc.scheduleProactiveRefresh();
+      }
+      rpc.connect();
+    } else {
+      rpc.clearRefreshTimer();
+    }
   } catch {
+    rpc.clearRefreshTimer();
     authState.userId = null;
     authState.username = "guest";
     authState.roles = [];
@@ -49,6 +63,9 @@ export async function refreshSession() {
 export async function loginAdmin(username, password) {
   const res = await rpc.call("auth.login", { username, password });
   setStoredToken(res.token);
+  if (rpc.isRefreshTokensEnabled()) {
+    rpc.scheduleProactiveRefresh(res.expires_in);
+  }
   const u = res.user;
   authState.userId = u.user_id;
   authState.username = u.username;
@@ -64,6 +81,7 @@ export async function logoutAdmin() {
   } catch {
     // Игнорируем сетевые ошибки при выходе
   }
+  rpc.notifyLogout();
   setStoredToken("");
   rpc.disconnect();
   authState.userId = null;

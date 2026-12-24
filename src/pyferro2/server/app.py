@@ -9,11 +9,13 @@
 4. `HTTP GET /files/<folder>/<filename>` — zero-copy отдача файлов через Rust (`proto.response_file`)
    или Nginx `X-Accel-Redirect` (`proto.response_empty`).
 5. `HTTP GET /pyferro_admin` — zero-copy раздача статической SPA панели управления через Rust.
-6. `HTTP GET /sitemap.xml` (`/sitemap-N.xml`), `/<indexnow_key>.txt` и Dynamic Rendering для ботов (`?bot=1`).
+6. `HTTP GET /pyferro/rpc.js` — раздача встроенного клиентского SDK с `ETag` (`304 Not Modified`).
+7. `HTTP GET /sitemap.xml` (`/sitemap-N.xml`), `/<indexnow_key>.txt` и Dynamic Rendering для ботов (`?bot=1`).
 """
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+import hashlib
 import logging
 import mimetypes
 from pathlib import Path
@@ -28,10 +30,33 @@ from granian.rsgi import (
 )
 import orjson
 from sqlalchemy import select
+from sqlalchemy.engine import make_url
 
 from pyferro2.auth.seeder import ensure_admin_user, load_guest_session_data, seed_system_roles
 from pyferro2.cache import cache_manager, load_cache_from_db, register_cache_rpc
-from pyferro2.core.constants import JsonRpcErrorCode, WsCloseCode
+from pyferro2.core.bus import (
+    EVENT_BROADCAST,
+    EVENT_CACHE_INVALIDATE,
+    EVENT_GUEST_PERMS_UPDATED,
+    EVENT_PLUGIN_SETTINGS_UPDATED,
+    EVENT_USER_DISCONNECT,
+    EVENT_USER_NOTIFY,
+    ClusterBus,
+    LocalBus,
+    check_bus_payload_size,
+)
+from pyferro2.core.constants import (
+    SESSION_COOKIE_NAME,
+    JsonRpcErrorCode,
+    WsCloseCode,
+)
+from pyferro2.core.idempotency import IdempotencyStore
+from pyferro2.core.json import json_dumps
+from pyferro2.core.plugin import (
+    PyFerroPlugin,
+    load_plugin_configs_from_db,
+    register_plugins_rpc,
+)
 from pyferro2.core.session import Session
 from pyferro2.core.session_data import GUEST_SESSION_DATA, SessionData
 from pyferro2.crud.engine import CrudEngine
@@ -39,8 +64,10 @@ from pyferro2.crud.rpc import register_crud_rpc
 from pyferro2.db.engine import Database, resolve_db_url
 from pyferro2.files.models import StoredFile
 from pyferro2.files.rpc import register_file_rpc
-from pyferro2.files.storage import FileMaxSizeExceededError, FileStorage
+from pyferro2.files.storage import FileMaxSizeExceededError, FileStorage, UploadTransactionStore
 from pyferro2.help.rpc import register_help_rpc
+from pyferro2.oauth.manager import get_auth_config
+from pyferro2.oauth.rpc import register_oauth_rpc
 from pyferro2.rpc.errors import RpcError
 from pyferro2.rpc.router import RpcRouter, default_router, encode_error
 from pyferro2.seo.models import get_seo_config
@@ -48,9 +75,14 @@ from pyferro2.seo.router import handle_bot_http
 from pyferro2.seo.rpc import register_seo_rpc
 from pyferro2.seo.site_tree import load_seo_from_db
 from pyferro2.seo.sitemap import handle_sitemap_http
-from pyferro2.oauth.rpc import register_oauth_rpc
 from pyferro2.server.auth_rpc import register_auth_rpc
-from pyferro2.server.tokens import TokenManager, extract_token_from_scope
+from pyferro2.server.tokens import (
+    DEFAULT_DEV_SECRET_KEY,
+    DEFAULT_TOKEN_TTL,
+    TokenManager,
+    extract_token_from_scope,
+)
+
 logger = logging.getLogger(__name__)
 _JSON_CONTENT_TYPE: tuple[str, str] = ("content-type", "application/json; charset=utf-8")
 _FILE_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
@@ -58,6 +90,52 @@ _FILE_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("content-security-policy", "default-src 'none'; sandbox"),
     ("referrer-policy", "no-referrer"),
 )
+_DEFAULT_AUTH_COOKIE_METHODS: frozenset[str] = frozenset({
+    "auth.login",
+    "auth.register",
+    "auth.verify_email_code",
+    "oauth.login",
+    "auth.logout",
+})
+_VALID_SAMESITE: frozenset[str] = frozenset({"Lax", "Strict", "None"})
+
+
+def _get_scope_client_ip(scope: Any) -> str:
+    """Извлекает IP клиента из RSGI `scope.client`."""
+    client = getattr(scope, "client", None)
+    if client is None and isinstance(scope, dict):
+        client = scope.get("client")
+    if isinstance(client, str):
+        raw = client.strip()
+        if raw.startswith("[") and "]:" in raw:
+            return raw[1 : raw.index("]:")]
+        if raw.count(":") == 1:
+            return raw.rsplit(":", 1)[0]
+        return raw
+    if isinstance(client, (tuple, list)) and client:
+        return str(client[0])
+    return ""
+
+
+def _get_scope_header(scope: Any, name: str) -> str | None:
+    """Читает HTTP/WS заголовок из RSGI scope без учёта регистра."""
+    headers = getattr(scope, "headers", None)
+    if headers is None and isinstance(scope, dict):
+        headers = scope.get("headers")
+    if headers is None:
+        return None
+    target = name.lower()
+    if hasattr(headers, "get"):
+        val = headers.get(target)
+        if val is None:
+            val = headers.get(name)
+        return str(val) if val is not None else None
+    if isinstance(headers, list):
+        for k, v in headers:
+            ks = k.decode("latin-1").lower() if isinstance(k, bytes) else str(k).lower()
+            if ks == target:
+                return v.decode("latin-1") if isinstance(v, bytes) else str(v)
+    return None
 
 
 def _granian_target_loader(target: Any) -> Any:
@@ -133,12 +211,37 @@ class PyFerroApp:
         "token_manager",
         "file_storage",
         "crud",
+        "bus",
         "guest_session_data",
         "admin_path",
         "frontend_dist",
         "docs_help_dir",
+        "strict_security",
+        "cookie_secure",
+        "cookie_samesite",
+        "allow_query_token",
+        "allowed_ws_origins",
+        "security_hsts",
+        "security_csp",
+        "max_rpc_body_bytes",
+        "max_ws_frame_bytes",
+        "max_concurrent_streams_per_session",
+        "enable_oauth",
+        "enable_registration",
+        "enable_cache",
+        "enable_admin_ui",
+        "auto_create_tables",
+        "fail_on_pending_migrations",
+        "auth_cookie_methods",
+        "_auth_cookie_hooks",
+        "_public_config_providers",
+        "_startup_lock_provider",
+        "_plugins",
+        "_started",
         "_sessions",
+        "_rpc_client_cache",
     )
+
     def __init__(
         self,
         db: Database | None = None,
@@ -146,20 +249,103 @@ class PyFerroApp:
         token_manager: TokenManager | None = None,
         file_storage: FileStorage | None = None,
         crud: CrudEngine | None = None,
-        secret_key: str = "pyferro2-dev-secret-key-change-in-prod-32b",
+        secret_key: str = DEFAULT_DEV_SECRET_KEY,
         admin_path: str = "/pyferro_admin",
         frontend_dist: Path | None = None,
         docs_help_dir: Path | str = "docs/help",
+        *,
+        strict_security: bool = False,
+        token_ttl: int | None = None,
+        cookie_secure: bool | None = None,
+        cookie_samesite: str = "Lax",
+        allow_query_token: bool | None = None,
+        allowed_ws_origins: set[str] | None = None,
+        security_hsts: str | None = None,
+        security_csp: str | None = None,
+        max_rpc_body_bytes: int = 2 * 1024 * 1024,
+        max_ws_frame_bytes: int = 1 * 1024 * 1024,
+        max_concurrent_streams_per_session: int = 16,
+        validate_types: bool | None = None,
+        default_file_public: bool | None = None,
+        max_file_token_ttl: int | None = None,
+        enable_oauth: bool | None = None,
+        enable_registration: bool | None = None,
+        enable_cache: bool = True,
+        enable_admin_ui: bool = True,
+        auto_create_tables: bool | None = None,
+        fail_on_pending_migrations: bool | None = None,
+        auth_cookie_methods: set[str] | frozenset[str] | None = None,
     ) -> None:
+        self.strict_security: bool = bool(strict_security)
+        if cookie_samesite not in _VALID_SAMESITE:
+            raise ValueError(f"Недопустимое значение cookie_samesite: {cookie_samesite!r}")
+        self.cookie_secure: bool | None = True if (cookie_secure is None and self.strict_security) else cookie_secure
+        self.cookie_samesite: str = cookie_samesite
+        self.allow_query_token: bool = (not self.strict_security) if allow_query_token is None else bool(allow_query_token)
+        self.allowed_ws_origins: frozenset[str] | None = (
+            frozenset(o.rstrip("/") for o in allowed_ws_origins) if allowed_ws_origins is not None else None
+        )
+        self.security_hsts: str | None = security_hsts
+        self.security_csp: str | None = security_csp
+        self.max_rpc_body_bytes: int = int(max_rpc_body_bytes)
+        self.max_ws_frame_bytes: int = int(max_ws_frame_bytes)
+        self.max_concurrent_streams_per_session: int = int(max_concurrent_streams_per_session)
+        self.enable_oauth: bool = (not self.strict_security) if enable_oauth is None else bool(enable_oauth)
+        self.enable_registration: bool = (
+            (not self.strict_security) if enable_registration is None else bool(enable_registration)
+        )
+        self.enable_cache: bool = bool(enable_cache)
+        self.enable_admin_ui: bool = bool(enable_admin_ui)
+        self.auto_create_tables: bool = (
+            (not self.strict_security) if auto_create_tables is None else bool(auto_create_tables)
+        )
+        self.fail_on_pending_migrations: bool = (
+            self.strict_security if fail_on_pending_migrations is None else bool(fail_on_pending_migrations)
+        )
+        self.auth_cookie_methods: set[str] = (
+            set(auth_cookie_methods) if auth_cookie_methods is not None else set(_DEFAULT_AUTH_COOKIE_METHODS)
+        )
+        self._auth_cookie_hooks: list[Callable[[Any, str, dict[str, Any] | None, list[tuple[str, str]], bool, str], None]] = []
+        self._public_config_providers: list[Callable[[], dict[str, Any]]] = []
+        self._startup_lock_provider: Callable[[Any], Any] | None = None
+
+        eff_validate_types = self.strict_security if validate_types is None else bool(validate_types)
+        eff_default_file_public = (not self.strict_security) if default_file_public is None else bool(default_file_public)
+        eff_max_file_token_ttl = (300 if self.strict_security else 3600) if max_file_token_ttl is None else int(max_file_token_ttl)
+
         self.db: Database = db if db is not None else Database()
-        self.router: RpcRouter = router if router is not None else RpcRouter()
+        self.router: RpcRouter = router if router is not None else RpcRouter(validate_types=eff_validate_types)
+        if validate_types is not None or self.strict_security:
+            self.router.validate_types = eff_validate_types
         self.router.include(default_router)
-        self.token_manager: TokenManager = (
-            token_manager if token_manager is not None else TokenManager(secret_key=secret_key)
-        )
-        self.file_storage: FileStorage = (
-            file_storage if file_storage is not None else FileStorage()
-        )
+
+        if token_manager is not None:
+            if self.strict_security and (
+                token_manager.secret_key == DEFAULT_DEV_SECRET_KEY or len(token_manager.secret_key) < 32
+            ):
+                raise RuntimeError(
+                    "В режиме strict_security=True требуется уникальный secret_key длиной не менее 32 символов"
+                )
+            self.token_manager = token_manager
+        else:
+            self.token_manager = TokenManager(
+                secret_key=secret_key,
+                default_ttl=DEFAULT_TOKEN_TTL if token_ttl is None else int(token_ttl),
+                strict_security=self.strict_security,
+            )
+
+        if file_storage is not None:
+            self.file_storage = file_storage
+            if default_file_public is not None or self.strict_security:
+                self.file_storage.default_file_public = eff_default_file_public
+            if max_file_token_ttl is not None or self.strict_security:
+                self.file_storage.max_file_token_ttl = eff_max_file_token_ttl
+        else:
+            self.file_storage = FileStorage(
+                default_file_public=eff_default_file_public,
+                max_file_token_ttl=eff_max_file_token_ttl,
+            )
+
         self.guest_session_data: SessionData = GUEST_SESSION_DATA
         self.admin_path: str = admin_path.rstrip("/") or "/pyferro_admin"
         if frontend_dist is not None:
@@ -170,6 +356,11 @@ class PyFerroApp:
             self.frontend_dist = repo_dist if repo_dist.exists() else pkg_dist
         self.docs_help_dir: Path = Path(docs_help_dir)
         self._sessions: set[Session] = set()
+        self.bus: ClusterBus = LocalBus()
+        self.bus.subscribe(self._handle_bus_event)
+        self._plugins: dict[str, PyFerroPlugin] = {}
+        self._started: bool = False
+        self._rpc_client_cache: tuple[int, int, bytes, str] | None = None
 
         self.crud: CrudEngine = (
             crud
@@ -180,11 +371,19 @@ class PyFerroApp:
             )
         )
 
-        # Регистрируем встроенные системные, файловые, CRUD и SEO RPC-методы
+        cache_manager.policy_enabled = self.enable_cache
+
+        # Регистрируем встроенные системные, файловые, CRUD, SEO и plugin RPC-методы
         register_auth_rpc(self.router, self.token_manager)
-        register_oauth_rpc(self.router, self.token_manager)
+        register_oauth_rpc(
+            self.router,
+            self.token_manager,
+            enable_oauth=self.enable_oauth,
+            enable_registration=self.enable_registration,
+            public_config_extras=self.get_public_config_extras,
+        )
         register_file_rpc(self.router, self.file_storage, self.token_manager)
-        register_crud_rpc(self.router, self.crud)
+        register_crud_rpc(self.router, self.crud, db_engine=self.db)
         register_seo_rpc(
             self.router,
             self.db,
@@ -192,24 +391,219 @@ class PyFerroApp:
             lambda: self.guest_session_data.permissions,
         )
         register_help_rpc(self.router, self.docs_help_dir)
-        register_cache_rpc(self.router)
+        register_cache_rpc(self.router, enable_cache=self.enable_cache)
+        register_plugins_rpc(self.router, self)
         cache_manager.set_broadcast_callback(self.broadcast_notification)
 
-    async def broadcast_notification(self, event: str, payload: Any) -> None:
-        """Рассылает серверное JSON-RPC уведомление всем активным WebSocket-сессиям."""
-        for sess in list(self._sessions):
-            try:
-                await sess.notify(event, payload)
-            except Exception:
-                pass
+    @property
+    def idempotency_store(self) -> IdempotencyStore:
+        """Возвращает активное хранилище ключей идемпотентности RPC."""
+        return self.router.idempotency_store
 
-    def _update_guest_permissions(self, permissions: frozenset[str]) -> None:
-        """Обновляет in-memory кэш прав роли `guest` при изменении матрицы прав."""
+    @idempotency_store.setter
+    def idempotency_store(self, store: IdempotencyStore) -> None:
+        self.router.idempotency_store = store
+
+    @property
+    def upload_tx_store(self) -> UploadTransactionStore:
+        """Возвращает активное хранилище транзакций загрузки файлов."""
+        return self.file_storage.tx_store
+
+    @upload_tx_store.setter
+    def upload_tx_store(self, store: UploadTransactionStore) -> None:
+        self.file_storage.tx_store = store
+
+    @property
+    def token_revocation_store(self) -> Any:
+        """Возвращает активный стор отзыва токенов (если подключён плагин)."""
+        return self.token_manager.revocation_store
+
+    @token_revocation_store.setter
+    def token_revocation_store(self, store: Any) -> None:
+        self.token_manager.revocation_store = store
+
+    @property
+    def plugins(self) -> tuple[PyFerroPlugin, ...]:
+        """Возвращает кортеж всех подключённых плагинов в порядке регистрации."""
+        return tuple(self._plugins.values())
+
+    def get_plugin(self, name: str) -> PyFerroPlugin | None:
+        """Возвращает подключённый плагин по уникальному имени (или `None`)."""
+        return self._plugins.get(name)
+
+    def use(self, plugin: PyFerroPlugin) -> PyFerroApp:
+        """
+        Подключает плагин к приложению (фаза 1 — синхронный `plugin.setup(app)`).
+        Порядок `app.use(...)` не влияет на `on_startup`, который запускается позже.
+        """
+        plugin_name = getattr(plugin, "name", "")
+        if not isinstance(plugin_name, str) or not plugin_name.strip():
+            raise ValueError("Плагин должен иметь непустое строковое поле 'name'")
+        if plugin_name in self._plugins:
+            raise ValueError(f"Плагин '{plugin_name}' уже зарегистрирован в приложении")
+        self._plugins[plugin_name] = plugin
+        plugin.setup(self)
+        return self
+
+    def plugin_migrations(self) -> list[Any]:
+        """Собирает дополнительные миграции из `plugin.migrations` всех подключённых плагинов."""
+        result: list[Any] = []
+        for plugin in self._plugins.values():
+            result.extend(getattr(plugin, "migrations", ()) or ())
+        return result
+
+    def register_auth_cookie_hook(
+        self,
+        hook: Callable[[Any, str, dict[str, Any] | None, list[tuple[str, str]], bool, str], None],
+    ) -> None:
+        """Регистрирует хук модификации HTTP auth-cookies (например, для `RefreshTokenPlugin`)."""
+        self._auth_cookie_hooks.append(hook)
+
+    def register_public_config_provider(
+        self,
+        provider: Callable[[], dict[str, Any]],
+    ) -> None:
+        """Регистрирует поставщика дополнительных полей для `system.get_public_config`."""
+        self._public_config_providers.append(provider)
+
+    def get_public_config_extras(self) -> dict[str, Any]:
+        """Собирает дополнительные поля от всех зарегистрированных провайдеров/плагинов."""
+        merged: dict[str, Any] = {}
+        for provider in self._public_config_providers:
+            try:
+                data = provider()
+                if isinstance(data, dict):
+                    merged.update(data)
+            except Exception:
+                logger.exception("Error in public_config provider")
+        return merged
+
+    def register_startup_lock_provider(self, provider: Callable[[Any], Any]) -> None:
+        """Регистрирует async-контекст-менеджер блокировки старта (например, `pg_advisory_lock`)."""
+        self._startup_lock_provider = provider
+
+    def _base_security_headers(self) -> list[tuple[str, str]]:
+        headers: list[tuple[str, str]] = [
+            ("x-content-type-options", "nosniff"),
+            ("x-frame-options", "DENY"),
+            ("referrer-policy", "strict-origin-when-cross-origin"),
+        ]
+        if self.security_hsts:
+            headers.append(("strict-transport-security", self.security_hsts))
+        if self.security_csp:
+            headers.append(("content-security-policy", self.security_csp))
+        return headers
+
+    def _resolve_cookie_secure(self, scope: Any) -> bool:
+        if self.cookie_secure is not None:
+            return self.cookie_secure
+        scheme = str(getattr(scope, "scheme", "") or "").lower()
+        if scheme == "https":
+            return True
+        proto = _get_scope_header(scope, "x-forwarded-proto")
+        if proto and proto.split(",")[0].strip().lower() == "https":
+            return True
+        return False
+
+    async def _handle_bus_event(self, event_type: str, payload: dict[str, Any]) -> None:
+        """Локальный обработчик событий, приходящих из `app.bus`."""
+        if event_type == EVENT_USER_NOTIFY:
+            uid = payload.get("user_id")
+            event = payload.get("event", "")
+            data = payload.get("payload")
+            if uid is not None and event:
+                for sess in list(self._sessions):
+                    if sess.data.user_id == uid:
+                        try:
+                            await sess.notify(event, data)
+                        except Exception:
+                            pass
+            return
+
+        if event_type == EVENT_USER_DISCONNECT:
+            uid = payload.get("user_id")
+            code = int(payload.get("code", WsCloseCode.POLICY_VIOLATION))
+            if uid is not None:
+                self.token_manager.revoke_user(int(uid))
+                cache_manager.invalidate_user(int(uid))
+                for sess in list(self._sessions):
+                    if sess.data.user_id == uid:
+                        await sess.request_disconnect(code)
+            return
+
+        if event_type == EVENT_BROADCAST:
+            event = payload.get("event", "")
+            data = payload.get("payload")
+            if event:
+                for sess in list(self._sessions):
+                    try:
+                        await sess.notify(event, data)
+                    except Exception:
+                        pass
+            return
+
+        if event_type == EVENT_GUEST_PERMS_UPDATED:
+            perms = frozenset(str(p) for p in (payload.get("permissions") or ()))
+            self._apply_local_guest_permissions(perms)
+            return
+
+        if event_type == EVENT_CACHE_INVALIDATE:
+            tables = set(payload.get("tables") or ())
+            if tables:
+                cache_manager.invalidate_tables_local(tables)
+            for sess in list(self._sessions):
+                try:
+                    await sess.notify("$cache.invalidate", payload)
+                except Exception:
+                    pass
+            return
+
+        if event_type == EVENT_PLUGIN_SETTINGS_UPDATED:
+            plugin_name = payload.get("plugin_name", "")
+            values = payload.get("values")
+            if plugin_name and isinstance(values, dict):
+                plugin = self._plugins.get(plugin_name)
+                if plugin is not None:
+                    plugin.apply_settings(values)
+            return
+
+    async def notify_user(self, user_id: int, event: str, payload: Any = None) -> None:
+        """
+        Отправляет целевое уведомление пользователю поверх `app.bus` (работает и в мультиворкере).
+        Проверяет ограничение размера сериализованного payload (<= 7500 байт).
+        """
+        bus_payload = {"user_id": int(user_id), "event": str(event), "payload": payload}
+        check_bus_payload_size(bus_payload)
+        await self.bus.publish(EVENT_USER_NOTIFY, bus_payload)
+
+    async def broadcast_notification(self, event: str, payload: Any) -> None:
+        """Рассылает серверное JSON-RPC уведомление через `app.bus` всем активным WS-сессиям."""
+        if event == "$cache.invalidate" and isinstance(payload, dict):
+            await self.bus.publish(EVENT_CACHE_INVALIDATE, payload)
+            return
+        await self.bus.publish(EVENT_BROADCAST, {"event": event, "payload": payload})
+
+    def _apply_local_guest_permissions(self, permissions: frozenset[str]) -> None:
         self.guest_session_data = SessionData.guest(permissions)
         for sess in list(self._sessions):
             sess._guest_permissions = permissions
             if sess.data.is_guest:
                 sess.reset_to_guest(permissions)
+
+    def _update_guest_permissions(self, permissions: frozenset[str]) -> None:
+        """Обновляет in-memory кэш прав роли `guest` и при распределённой шине рассылает событие."""
+        self._apply_local_guest_permissions(permissions)
+        if self.bus.is_distributed:
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(
+                    self.bus.publish(
+                        EVENT_GUEST_PERMS_UPDATED,
+                        {"permissions": sorted(permissions)},
+                    )
+                )
+            except RuntimeError:
+                pass
 
     async def disconnect_user(
         self,
@@ -217,45 +611,98 @@ class PyFerroApp:
         code: int = WsCloseCode.POLICY_VIOLATION,
     ) -> None:
         """
-        Отзывает JWT-токены пользователя и запрашивает корректный дисконнект
-        всех его открытых WebSocket-сессий (после завершения текущих атомарных RPC).
+        Отзывает JWT-токены пользователя, сбрасывает его L1-кэш и запрашивает корректный
+        дисконнект всех его открытых WebSocket-сессий через `app.bus`.
         """
-        self.token_manager.revoke_user(user_id)
-        for sess in list(self._sessions):
-            if sess.data.user_id == user_id:
-                await sess.request_disconnect(code)
+        await self.bus.publish(
+            EVENT_USER_DISCONNECT,
+            {"user_id": int(user_id), "code": int(code)},
+        )
 
     async def startup(self) -> None:
-        """Инициализирует таблицы БД, системные роли, кэш разрешений гостя, дерево SEO и правила кеша."""
+        """Инициализирует таблицы БД, роли, конфиги плагинов, шину событий и вызывает `on_startup` плагинов."""
         self.router.include(default_router)
-        await self.db.create_tables()
-        await self._warn_pending_migrations()
+        if self.auto_create_tables:
+            await self.db.create_tables()
+        await self._check_pending_migrations()
         async with self.db.session() as session:
-            await seed_system_roles(session)
-            self.guest_session_data = await load_guest_session_data(session)
-            await load_seo_from_db(session)
-            await load_cache_from_db(session)
+            if self._startup_lock_provider is not None:
+                async with self._startup_lock_provider(session):
+                    await seed_system_roles(session)
+                    self.guest_session_data = await load_guest_session_data(session)
+                    await load_seo_from_db(session)
+                    await load_cache_from_db(session)
+                    await load_plugin_configs_from_db(session, self._plugins.values())
+            else:
+                await seed_system_roles(session)
+                self.guest_session_data = await load_guest_session_data(session)
+                await load_seo_from_db(session)
+                await load_cache_from_db(session)
+                await load_plugin_configs_from_db(session, self._plugins.values())
 
-    async def _warn_pending_migrations(self) -> None:
-        """Пишет WARNING, если в БД есть неприменённые миграции (применяются через `--migrate`)."""
+        # Переподписываемся на случай, если один из плагинов подменил app.bus в setup()
+        self.bus.subscribe(self._handle_bus_event)
+        await self.bus.start()
+
+        for plugin in self._plugins.values():
+            await plugin.on_startup(self)
+        self._started = True
+
+    def _format_migrate_hint(self) -> str:
+        """Формирует точную команду миграции с учётом точки входа, URL БД и миграций плагинов."""
+        if sys.argv:
+            argv0 = sys.argv[0]
+            if argv0.endswith(".py") and Path(argv0).name not in ("__main__.py", "pytest"):
+                return f'python "{argv0}" --migrate' if " " in argv0 else f"python {argv0} --migrate"
+        has_plugin_migrations = bool(self.plugin_migrations())
+        if self.db.url == resolve_db_url() and not has_plugin_migrations:
+            return "python -m pyferro2 --migrate"
+        try:
+            safe_url = make_url(self.db.url).render_as_string(hide_password=True)
+        except Exception:
+            safe_url = self.db.url
+        cmd = f'python -m pyferro2 --migrate --db "{safe_url}"'
+        if has_plugin_migrations:
+            cmd += " (или python <app.py> --migrate для миграций плагинов)"
+        return cmd
+
+    async def _check_pending_migrations(self) -> None:
+        """Проверяет неприменённые миграции: при `fail_on_pending_migrations=True` падает, иначе пишет WARNING."""
         from pyferro2.migrations.runner import get_pending
 
         try:
             async with self.db.session() as session:
-                pending = await get_pending(session)
-        except Exception:
+                pending = await get_pending(session, extra_migrations=self.plugin_migrations())
+        except Exception as exc:
+            if self.fail_on_pending_migrations:
+                raise RuntimeError(f"Не удалось проверить статус миграций БД: {exc}") from exc
             return
         if pending:
-            logger.warning(
-                "В БД есть неприменённые миграции (%s). Выполните: python -m pyferro2 --migrate",
-                ", ".join(f"v{m.version}" for m in pending),
-            )
+            versions = ", ".join(f"v{m.version}" for m in pending)
+            msg = f"В БД есть неприменённые миграции ({versions}). Выполните: {self._format_migrate_hint()}"
+            if self.fail_on_pending_migrations:
+                raise RuntimeError(msg)
+            logger.warning(msg)
+
+    async def _warn_pending_migrations(self) -> None:
+        """Совместимый алиас для проверки неприменённых миграций."""
+        await self._check_pending_migrations()
 
     async def shutdown(self) -> None:
-        """Корректно закрывает активные сессии и соединения с БД."""
+        """Корректно останавливает плагины (в обратном порядке), шину, сессии и соединения с БД."""
+        for plugin in reversed(list(self._plugins.values())):
+            try:
+                await plugin.on_shutdown(self)
+            except Exception:
+                logger.exception("Error during on_shutdown for plugin '%s'", plugin.name)
+        try:
+            await self.bus.stop()
+        except Exception:
+            logger.exception("Error stopping ClusterBus")
         for sess in list(self._sessions):
             await sess.request_disconnect(WsCloseCode.GOING_AWAY)
         self._sessions.clear()
+        self._started = False
         await self.db.close()
 
     def handle_cli(self, argv: list[str] | None = None) -> bool:
@@ -339,7 +786,7 @@ class PyFerroApp:
 
             async def _migrate() -> list[str]:
                 try:
-                    return await run_migrations(target_db)
+                    return await run_migrations(target_db, extra_migrations=self.plugin_migrations())
                 finally:
                     await target_db.close()
 
@@ -401,6 +848,12 @@ class PyFerroApp:
         if self.handle_cli():
             return
 
+        if workers > 1 and not self.bus.is_distributed:
+            raise RuntimeError(
+                f"Запуск с workers={workers} требует распределённую шину ClusterBus "
+                "(например, подключите app.use(PostgresClusterPlugin()))"
+            )
+
         try:
             from granian import Granian
         except ImportError as exc:
@@ -443,11 +896,22 @@ class PyFerroApp:
 
     def authenticate_scope(self, scope: Any) -> SessionData:
         """
-        Извлекает токен (`Bearer` -> кука `ferro_session` -> `?token=`),
-        проверяет его в `TokenManager` за O(1) и записывает `session_data` в scope.
+        Синхронно извлекает токен и проверяет его в `TokenManager` за O(1).
         """
-        token = extract_token_from_scope(scope)
+        token = extract_token_from_scope(scope, allow_query_token=self.allow_query_token)
         session_data = self.token_manager.resolve_token(token)
+        if session_data is None:
+            session_data = self.guest_session_data
+        _set_scope_session_data(scope, session_data)
+        return session_data
+
+    async def authenticate_scope_async(self, scope: Any) -> SessionData:
+        """
+        Асинхронно аутентифицирует scope: горячий путь ~20 нс в RAM,
+        холодный путь проверяет `pf_revoked_tokens`, `User.is_active` и `token_version` в БД.
+        """
+        token = extract_token_from_scope(scope, allow_query_token=self.allow_query_token)
+        session_data = await self.token_manager.resolve_token_async(token, db=self.db)
         if session_data is None:
             session_data = self.guest_session_data
         _set_scope_session_data(scope, session_data)
@@ -461,7 +925,7 @@ class PyFerroApp:
         if not proto_type and isinstance(scope, dict):
             proto_type = scope.get("type", "")
 
-        session_data = self.authenticate_scope(scope)
+        session_data = await self.authenticate_scope_async(scope)
 
         if proto_type in ("websocket", "ws"):
             await self._handle_websocket(scope, proto, session_data)
@@ -483,6 +947,15 @@ class PyFerroApp:
                 pass
             return
 
+        if self.allowed_ws_origins is not None:
+            origin = (_get_scope_header(scope, "origin") or "").strip().rstrip("/")
+            if not origin or origin not in self.allowed_ws_origins:
+                try:
+                    proto.close(WsCloseCode.POLICY_VIOLATION)
+                except Exception:
+                    pass
+                return
+
         try:
             transport = await proto.accept()
         except Exception:
@@ -493,7 +966,7 @@ class PyFerroApp:
         async def ws_notify(event: str, payload: Any) -> None:
             if ws_closed:
                 return
-            frame_bytes = orjson.dumps({
+            frame_bytes = json_dumps({
                 "jsonrpc": "2.0",
                 "method": event,
                 "params": payload,
@@ -540,6 +1013,11 @@ class PyFerroApp:
                 if not raw or session.is_closing:
                     continue
 
+                raw_size = len(raw.encode("utf-8")) if isinstance(raw, str) else len(raw)
+                if self.max_ws_frame_bytes > 0 and raw_size > self.max_ws_frame_bytes:
+                    await ws_close(WsCloseCode.MESSAGE_TOO_BIG)
+                    break
+
                 # Легковесный текстовый Heartbeat без парсинга JSON
                 if raw in ("ping", b"ping"):
                     await transport.send_str("pong")
@@ -567,7 +1045,7 @@ class PyFerroApp:
         Обрабатывает входящий JSON-RPC фрейм по WebSocket:
         - Если вызван мультиретурн-метод (`yield`), запускает потоковую передачу чанков с тем же `id`.
         - Если вызван обычный `return`-метод, выполняет его, гарантированно отправляет ответ,
-          и только после этого завершает RPC-цикл (применяя отложенный дисконнект, если он был запрошен).
+          и только после этого завершает RPC-цикл.
         """
         try:
             packet = orjson.loads(raw)
@@ -592,6 +1070,19 @@ class PyFerroApp:
             req_id = packet.get("id")
             raw_params = packet.get("params")
 
+            if (
+                self.max_concurrent_streams_per_session > 0
+                and len(session._stream_tasks) >= self.max_concurrent_streams_per_session
+            ):
+                if req_id is not None and not session._closed:
+                    eb = encode_error(
+                        req_id,
+                        JsonRpcErrorCode.CONFLICT,
+                        f"Превышен лимит одновременных потоков ({self.max_concurrent_streams_per_session})",
+                    )
+                    await transport.send_str(eb.decode("utf-8"))
+                return
+
             async def _run_stream() -> None:
                 try:
                     async for item in self.router.stream(
@@ -599,7 +1090,7 @@ class PyFerroApp:
                     ):
                         if session._closed:
                             break
-                        chunk_bytes = orjson.dumps({
+                        chunk_bytes = json_dumps({
                             "jsonrpc": "2.0",
                             "result": item,
                             "id": req_id,
@@ -607,7 +1098,7 @@ class PyFerroApp:
                         await transport.send_str(chunk_bytes.decode("utf-8"))
                     # Протокольный маркер конца стрима (вне `result`, не смешивается с бизнес-данными)
                     if req_id is not None and not session._closed:
-                        end_bytes = orjson.dumps({
+                        end_bytes = json_dumps({
                             "jsonrpc": "2.0",
                             "result": None,
                             "id": req_id,
@@ -621,6 +1112,7 @@ class PyFerroApp:
                 except asyncio.CancelledError:
                     raise
                 except Exception:
+                    logger.exception("Unhandled exception in WS stream '%s'", method_name)
                     if req_id is not None and not session._closed:
                         eb = encode_error(
                             req_id,
@@ -637,7 +1129,14 @@ class PyFerroApp:
         # Обычный атомарный `return`-вызов: удерживаем счетчик активных RPC до отправки ответа в сокет
         session.begin_rpc()
         try:
-            resp_bytes = await self.router.handle_packet(packet, session, db=self.db)
+            resp_bytes = await self.router.handle_packet(
+                packet,
+                session,
+                db=self.db,
+                transport="ws",
+                client_ip=_get_scope_client_ip(scope),
+                scope=scope,
+            )
             _set_scope_session_data(scope, session.data)
 
             if resp_bytes is not None and not session._closed:
@@ -655,40 +1154,122 @@ class PyFerroApp:
         path = getattr(scope, "path", "/")
 
         if (path == "/rpc" or path == "/rpc/") and method == "POST":
-            body = await proto()
+            sec_headers = self._base_security_headers()
+            raw_cl = _get_scope_header(scope, "content-length")
+            if raw_cl is not None:
+                try:
+                    declared_len = int(raw_cl)
+                except (TypeError, ValueError):
+                    proto.response_bytes(
+                        400,
+                        [_JSON_CONTENT_TYPE, *sec_headers],
+                        json_dumps({"error": "Некорректный заголовок Content-Length"}),
+                    )
+                    return
+                if declared_len < 0:
+                    proto.response_bytes(
+                        400,
+                        [_JSON_CONTENT_TYPE, *sec_headers],
+                        json_dumps({"error": "Некорректный заголовок Content-Length"}),
+                    )
+                    return
+                if self.max_rpc_body_bytes > 0 and declared_len > self.max_rpc_body_bytes:
+                    proto.response_bytes(
+                        413,
+                        [_JSON_CONTENT_TYPE, *sec_headers],
+                        json_dumps({"error": f"Превышен лимит тела RPC-запроса ({self.max_rpc_body_bytes} байт)"}),
+                    )
+                    return
+
+            chunks: list[bytes] = []
+            total_len = 0
+            async for chunk in _iter_rsgi_chunks(proto):
+                total_len += len(chunk)
+                if self.max_rpc_body_bytes > 0 and total_len > self.max_rpc_body_bytes:
+                    proto.response_bytes(
+                        413,
+                        [_JSON_CONTENT_TYPE, *sec_headers],
+                        json_dumps({"error": f"Превышен лимит тела RPC-запроса ({self.max_rpc_body_bytes} байт)"}),
+                    )
+                    return
+                chunks.append(chunk)
+            body = b"".join(chunks)
+
+            req_method = ""
+            try:
+                req_obj = orjson.loads(body)
+                if isinstance(req_obj, dict) and isinstance(req_obj.get("method"), str):
+                    req_method = req_obj["method"]
+            except Exception:
+                pass
+
             session = Session(
                 session_id=f"http-{secrets.token_hex(6)}",
                 data=session_data,
                 guest_permissions=self.guest_session_data.permissions,
             )
-            resp_bytes = await self.router.handle_raw(body, session, db=self.db)
+            resp_bytes = await self.router.handle_raw(
+                body,
+                session,
+                db=self.db,
+                transport="http",
+                client_ip=_get_scope_client_ip(scope),
+                scope=scope,
+            )
             _set_scope_session_data(scope, session.data)
 
-            headers: list[tuple[str, str]] = [_JSON_CONTENT_TYPE]
-            if resp_bytes:
-                if b'"token"' in resp_bytes:
+            headers: list[tuple[str, str]] = [_JSON_CONTENT_TYPE, *sec_headers]
+            if resp_bytes and (req_method in self.auth_cookie_methods or self._auth_cookie_hooks):
+                try:
+                    res_obj = orjson.loads(resp_bytes)
+                except Exception:
+                    res_obj = None
+                is_secure = self._resolve_cookie_secure(scope)
+                sec_attr = "; Secure" if is_secure else ""
+                result = (
+                    res_obj.get("result")
+                    if isinstance(res_obj, dict) and "error" not in res_obj and isinstance(res_obj.get("result"), dict)
+                    else None
+                )
+                if result is not None and req_method in self.auth_cookie_methods:
+                    if req_method == "auth.logout" or req_method == "auth.logout_all" or result.get("status") == "logged_out":
+                        headers.append((
+                            "set-cookie",
+                            f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite={self.cookie_samesite}; Max-Age=0{sec_attr}",
+                        ))
+                    elif isinstance(result.get("token"), str):
+                        tok = result["token"]
+                        if "\r" not in tok and "\n" not in tok:
+                            headers.append((
+                                "set-cookie",
+                                f"{SESSION_COOKIE_NAME}={tok}; Path=/; HttpOnly; SameSite={self.cookie_samesite}; Max-Age={self.token_manager.default_ttl}{sec_attr}",
+                            ))
+                for hook in self._auth_cookie_hooks:
                     try:
-                        res_obj = orjson.loads(resp_bytes)
-                        if isinstance(res_obj, dict):
-                            result = res_obj.get("result")
-                            if isinstance(result, dict) and "token" in result:
-                                tok = result["token"]
-                                headers.append((
-                                    "set-cookie",
-                                    f"{SESSION_COOKIE_NAME}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800",
-                                ))
+                        hook(scope, req_method, result, headers, is_secure, self.cookie_samesite)
                     except Exception:
-                        pass
-                elif b'"logged_out"' in resp_bytes:
-                    headers.append((
-                        "set-cookie",
-                        f"{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
-                    ))
+                        logger.exception("Auth cookie hook error for method '%s'", req_method)
 
             proto.response_bytes(200, headers, resp_bytes or b"")
             return
 
         if path == "/auth/callback" and method == "GET":
+            if not self.enable_oauth:
+                proto.response_bytes(
+                    403,
+                    [_JSON_CONTENT_TYPE, *self._base_security_headers()],
+                    json_dumps({"error": "OAuth отключен политикой приложения"}),
+                )
+                return
+            async with self.db.session() as db_sess:
+                oauth_cfg = await get_auth_config(db_sess, "oauth")
+            if oauth_cfg is not None and not oauth_cfg.is_enabled:
+                proto.response_bytes(
+                    403,
+                    [_JSON_CONTENT_TYPE, *self._base_security_headers()],
+                    json_dumps({"error": "Внешняя авторизация (OAuth) отключена"}),
+                )
+                return
             await self._handle_http_oauth_callback(proto)
             return
 
@@ -700,7 +1281,11 @@ class PyFerroApp:
             await self._handle_http_file_download(scope, proto, session_data)
             return
 
-        if method == "GET" and (
+        if path == "/pyferro/rpc.js" and method in ("GET", "HEAD"):
+            await self._handle_http_rpc_client(scope, proto, method)
+            return
+
+        if self.enable_admin_ui and method == "GET" and (
             path == self.admin_path or path.startswith(f"{self.admin_path}/")
         ):
             await self._handle_http_admin_spa(path, proto)
@@ -773,6 +1358,53 @@ class PyFerroApp:
         )
         proto.response_bytes(200, [("content-type", "text/html; charset=utf-8")], html)
 
+    def _load_rpc_client_asset(self) -> tuple[bytes, str] | None:
+        """Загружает и кеширует клиентский SDK `rpc.js` с ETag по SHA-256."""
+        src_path = Path(__file__).resolve().parent.parent / "frontend" / "rpc.js"
+        try:
+            st = src_path.stat()
+        except OSError:
+            return None
+        cached = self._rpc_client_cache
+        if cached is not None and (cached[0], cached[1]) == (st.st_mtime_ns, st.st_size):
+            return (cached[2], cached[3])
+        data = src_path.read_bytes()
+        etag = f'"{hashlib.sha256(data).hexdigest()[:16]}"'
+        self._rpc_client_cache = (st.st_mtime_ns, st.st_size, data, etag)
+        return (data, etag)
+
+    async def _handle_http_rpc_client(self, scope: Any, proto: Any, method: str) -> None:
+        """Раздает встроенный клиентский SDK `/pyferro/rpc.js` с поддержкой ETag (304)."""
+        asset = self._load_rpc_client_asset()
+        if asset is None:
+            proto.response_bytes(
+                404,
+                [_JSON_CONTENT_TYPE, *self._base_security_headers()],
+                orjson.dumps({"error": "Клиентский SDK /pyferro/rpc.js не найден"}),
+            )
+            return
+        data, etag = asset
+        headers = [
+            ("content-type", "application/javascript; charset=utf-8"),
+            ("etag", etag),
+            ("cache-control", "no-cache"),
+            ("content-length", str(len(data))),
+            *self._base_security_headers(),
+        ]
+        inm = _get_scope_header(scope, "if-none-match")
+        if inm:
+            for raw_tag in inm.split(","):
+                candidate = raw_tag.strip()
+                if candidate.startswith("W/"):
+                    candidate = candidate[2:].strip()
+                if candidate == "*" or candidate == etag:
+                    proto.response_empty(304, headers)
+                    return
+        if method == "HEAD":
+            proto.response_empty(200, headers)
+            return
+        proto.response_bytes(200, headers, data)
+
     async def _handle_http_admin_spa(self, path: str, proto: Any) -> None:
         """Раздает статическую сборку SPA панели управления `/pyferro_admin` zero-copy через Rust."""
         rel_part = path[len(self.admin_path) :].lstrip("/")
@@ -785,7 +1417,7 @@ class PyFerroApp:
         if not target_file.is_file():
             proto.response_bytes(
                 404,
-                [_JSON_CONTENT_TYPE],
+                [_JSON_CONTENT_TYPE, *self._base_security_headers()],
                 orjson.dumps({"error": "Сборка панели /pyferro_admin не найдена"}),
             )
             return
@@ -794,7 +1426,7 @@ class PyFerroApp:
         content_type = mime_type or "application/octet-stream"
         proto.response_file(
             200,
-            [("content-type", content_type)],
+            [("content-type", content_type), *self._base_security_headers()],
             str(target_file),
         )
 
@@ -835,7 +1467,7 @@ class PyFerroApp:
             else "application/octet-stream"
         )
 
-        tx = self.file_storage.get_transaction(folder_hash)
+        tx = await self.file_storage.get_transaction_async(folder_hash)
         if tx is None:
             proto.response_bytes(
                 404,

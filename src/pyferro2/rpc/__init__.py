@@ -8,13 +8,20 @@ from pyferro2.rpc.contract import (
     verify_rpc_calls,
 )
 from pyferro2.rpc.errors import (
+    ConflictError,
     ForbiddenError,
     InvalidParamsError,
     MethodNotFoundError,
+    NotFoundError,
+    RateLimitError,
     RpcError,
     UnauthorizedError,
+    ValidationError,
 )
 from pyferro2.rpc.router import (
+    AfterRpcHook,
+    BeforeRpcHook,
+    RpcContext,
     RpcMethodSpec,
     RpcRouter,
     check_rpc_access,
@@ -25,6 +32,9 @@ from pyferro2.rpc.router import (
 __all__ = [
     "RpcRouter",
     "RpcMethodSpec",
+    "RpcContext",
+    "BeforeRpcHook",
+    "AfterRpcHook",
     "RpcContractIssue",
     "default_router",
     "rpc_method",
@@ -34,6 +44,10 @@ __all__ = [
     "RpcError",
     "UnauthorizedError",
     "ForbiddenError",
+    "ConflictError",
+    "RateLimitError",
     "MethodNotFoundError",
     "InvalidParamsError",
+    "ValidationError",
+    "NotFoundError",
 ]

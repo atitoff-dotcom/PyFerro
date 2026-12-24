@@ -1,22 +1,31 @@
 """
-Менеджер бизнес-логики внешней авторизации, брендинга и регистрации.
+Менеджер бизнес-логики внешней авторизации, брендинга, CSRF state и регистрации.
 """
 
 import re
 import secrets
+import time
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-import orjson
 
 from pyferro2.auth.models import Role, User
+from pyferro2.auth.passwords import hash_password_async
+from pyferro2.core.json import json_dumps
 from pyferro2.core.session_data import SessionData
 from pyferro2.oauth.models import AuthConfig, OAuthAccount
 from pyferro2.oauth.providers import ExternalUserProfile, PROVIDERS
 from pyferro2.rpc.errors import ForbiddenError, NotFoundError, ValidationError
 
+SECRET_CONFIG_KEYS: frozenset[str] = frozenset({"password", "client_secret", "bot_token"})
+SECRET_MASK = "***"
+
 DEFAULT_CONFIGS: dict[str, dict[str, Any]] = {
+    "oauth": {
+        "is_enabled": True,
+        "config": {},
+    },
     "branding": {
         "is_enabled": True,
         "config": {
@@ -27,7 +36,7 @@ DEFAULT_CONFIGS: dict[str, dict[str, Any]] = {
     "registration": {
         "is_enabled": True,
         "config": {
-            "allow_registration": True,
+            "allow_registration": False,
             "require_email_verification": False,
         },
     },
@@ -44,11 +53,11 @@ DEFAULT_CONFIGS: dict[str, dict[str, Any]] = {
         },
     },
     "vk": {
-        "is_enabled": True,
+        "is_enabled": False,
         "config": {
-            "client_id": "54878944",
+            "client_id": "",
             "client_secret": "",
-            "redirect_uri": "https://stage.agrita.ru/auth/callback",
+            "redirect_uri": "",
         },
     },
     "yandex": {
@@ -56,7 +65,7 @@ DEFAULT_CONFIGS: dict[str, dict[str, Any]] = {
         "config": {
             "client_id": "",
             "client_secret": "",
-            "redirect_uri": "https://stage.agrita.ru/auth/callback",
+            "redirect_uri": "",
         },
     },
     "telegram": {
@@ -71,10 +80,64 @@ DEFAULT_CONFIGS: dict[str, dict[str, Any]] = {
         "config": {
             "client_id": "",
             "client_secret": "",
-            "redirect_uri": "https://stage.agrita.ru/auth/callback",
+            "redirect_uri": "",
         },
     },
 }
+
+
+class OAuthStateStore:
+    """Одноразовое серверное хранилище CSRF `state` для OAuth2-провайдеров (TTL 10 мин)."""
+
+    def __init__(self, ttl_seconds: float = 600.0) -> None:
+        self.ttl_seconds: float = float(ttl_seconds)
+        self._states: dict[tuple[str, str], float] = {}
+
+    def sweep_expired(self, now: float | None = None) -> int:
+        ts = time.monotonic() if now is None else now
+        expired = [k for k, exp in self._states.items() if exp <= ts]
+        for k in expired:
+            self._states.pop(k, None)
+        return len(expired)
+
+    def issue(self, provider: str, state: str | None = None) -> str:
+        now = time.monotonic()
+        self.sweep_expired(now)
+        actual_state = state.strip() if (state and state.strip()) else secrets.token_urlsafe(24)
+        self._states[(provider, actual_state)] = now + self.ttl_seconds
+        return actual_state
+
+    def consume(self, provider: str, state: str | None) -> bool:
+        now = time.monotonic()
+        self.sweep_expired(now)
+        if not state or not state.strip():
+            return False
+        exp = self._states.pop((provider, state.strip()), None)
+        return exp is not None and exp > now
+
+    def clear(self) -> None:
+        self._states.clear()
+
+
+oauth_state_store = OAuthStateStore()
+
+
+def mask_config_secrets(config: dict[str, Any]) -> dict[str, Any]:
+    """Возвращает копию словаря настроек с замаскированными секретными ключами (`"***"`)."""
+    masked = dict(config)
+    for key in SECRET_CONFIG_KEYS:
+        if key in masked and masked[key]:
+            masked[key] = SECRET_MASK
+    return masked
+
+
+def merge_config_secrets(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Сохраняет прежние значения секретных полей, если клиент передал `"***"`."""
+    merged = dict(incoming)
+    for key in SECRET_CONFIG_KEYS:
+        if merged.get(key) == SECRET_MASK and key in existing:
+            merged[key] = existing[key]
+    return merged
 
 
 async def seed_auth_configs(db: AsyncSession) -> None:
@@ -86,7 +149,7 @@ async def seed_auth_configs(db: AsyncSession) -> None:
             record = AuthConfig(
                 key=key,
                 is_enabled=spec["is_enabled"],
-                config_json=orjson.dumps(spec["config"]).decode("utf-8"),
+                config_json=json_dumps(spec["config"]).decode("utf-8"),
             )
             db.add(record)
     await db.commit()
@@ -106,7 +169,7 @@ async def get_or_create_config(db: AsyncSession, key: str) -> AuthConfig:
         cfg = AuthConfig(
             key=key,
             is_enabled=def_spec["is_enabled"],
-            config_json=orjson.dumps(def_spec["config"]).decode("utf-8"),
+            config_json=json_dumps(def_spec["config"]).decode("utf-8"),
         )
         db.add(cfg)
         await db.commit()
@@ -137,13 +200,15 @@ async def link_or_create_oauth_user(
     db: AsyncSession,
     profile: ExternalUserProfile,
     session_data: SessionData,
+    *,
+    enable_registration: bool = True,
 ) -> User:
     """
     Основная логика связывания пользователя:
     1. Если сессия авторизована -> привязываем к текущему user_id.
     2. Если есть связка в pf_auth_oauth -> авторизуем найденного пользователя.
-    3. Если email совпал с существующим в pf_auth_user -> привязываем к нему.
-    4. Иначе -> проверяем флаг регистрации, создаем User + OAuthAccount.
+    3. Если email подтверждён (`email_verified=True`) и совпал с pf_auth_user -> привязываем к нему.
+    4. Иначе -> проверяем флаг регистрации (политика и БД), создаем User + OAuthAccount.
     """
     # 1. Если пользователь уже вошел в систему
     if not session_data.is_guest and session_data.user_id is not None:
@@ -152,7 +217,6 @@ async def link_or_create_oauth_user(
         if current_user is None:
             raise NotFoundError("Текущий пользователь не найден")
 
-        # Проверяем, не привязан ли этот внешний аккаунт уже к кому-то
         acc_stmt = select(OAuthAccount).where(
             OAuthAccount.provider == profile.provider,
             OAuthAccount.provider_user_id == profile.provider_user_id,
@@ -189,8 +253,8 @@ async def link_or_create_oauth_user(
             await db.commit()
             return existing_user
 
-    # 3. Бесшовное связывание по Email
-    if profile.email:
+    # 3. Бесшовное связывание по Email (ТОЛЬКО для подтверждённых email)
+    if profile.email and profile.email_verified:
         email_stmt = select(User).where(User.email == profile.email.strip().lower())
         matched_user = (await db.execute(email_stmt)).scalar_one_or_none()
         if matched_user is not None:
@@ -207,11 +271,15 @@ async def link_or_create_oauth_user(
             return matched_user
 
     # 4. Регистрация нового пользователя
+    if not enable_registration:
+        raise ForbiddenError("Регистрация новых пользователей отключена политикой приложения")
     reg_cfg = await get_or_create_config(db, "registration")
-    if not reg_cfg.is_enabled or not reg_cfg.config.get("allow_registration", True):
+    if not reg_cfg.is_enabled or not reg_cfg.config.get("allow_registration", False):
         raise ForbiddenError("Регистрация новых пользователей отключена администратором")
 
-    base_username = profile.username or (profile.email.split("@")[0] if profile.email else f"{profile.provider}_{profile.provider_user_id}")
+    base_username = profile.username or (
+        profile.email.split("@")[0] if profile.email else f"{profile.provider}_{profile.provider_user_id}"
+    )
     final_username = await find_available_username(db, base_username)
 
     new_user = User(
@@ -219,11 +287,9 @@ async def link_or_create_oauth_user(
         email=profile.email.strip().lower() if profile.email else None,
         full_name=profile.display_name or final_username,
         is_active=True,
+        password_hash=await hash_password_async(secrets.token_urlsafe(32)),
     )
-    # Случайный надежный пароль (вход по паролю пока не активен)
-    new_user.set_password(secrets.token_urlsafe(32))
 
-    # Выдаем стандартную роль 'user'
     role_stmt = select(Role).where(Role.name == "user")
     user_role = (await db.execute(role_stmt)).scalar_one_or_none()
     if user_role is not None:

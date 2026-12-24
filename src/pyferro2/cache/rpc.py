@@ -1,12 +1,5 @@
 """
 JSON-RPC обработчики подсистемы кеширования и Offline-First для панели управления (`/pyferro_admin`).
-
-Все административные методы защищены системной ролью `admRole.adm_cache` (а также `adm_settings` и `admin`)
-и регистрируются в карточке `cache.*`:
-- `cache.get_settings`
-- `cache.save_settings`
-- `cache.purge_all`
-- `cache.get_manifest` (публичный манифест для синхронизации клиентского IndexedDB)
 """
 
 from __future__ import annotations
@@ -22,6 +15,7 @@ from pyferro2.cache.manager import (
     save_cache_to_db,
 )
 from pyferro2.core.constants import admRole
+from pyferro2.rpc.errors import ForbiddenError
 
 if TYPE_CHECKING:
     from pyferro2.rpc.router import RpcRouter, RpcMethodSpec
@@ -36,6 +30,7 @@ _SYSTEM_CARD_PREFIXES: tuple[str, ...] = (
     "help.",
     "files.",
     "cache.",
+    "plugins.",
     "User.",
     "Role.",
     "RolePermission.",
@@ -64,14 +59,17 @@ def infer_method_cache_scope(spec: RpcMethodSpec) -> str:
     return "user"
 
 
-def register_cache_rpc(router: RpcRouter) -> None:
+def register_cache_rpc(router: RpcRouter, *, enable_cache: bool = True) -> None:
     """Регистрирует RPC-методы `cache.*` в роутере."""
 
     class cache:
         @router.rpc_method(public=True)
         async def get_manifest() -> dict[str, Any]:
             """Возвращает компактный манифест правил кеширования для клиентского IndexedDB."""
-            return cache_manager.config.to_public_manifest()
+            manifest = cache_manager.config.to_public_manifest()
+            if not enable_cache or not cache_manager.policy_enabled:
+                return {**manifest, "enabled": False, "rules": {}}
+            return manifest
 
         @router.rpc_method(role=[admRole.adm_cache, admRole.adm_settings, admRole.adm_rpc])
         async def get_settings(db: AsyncSession) -> dict[str, Any]:
@@ -81,6 +79,7 @@ def register_cache_rpc(router: RpcRouter) -> None:
             """
             await load_cache_from_db(db)
             cfg = cache_manager.config
+            policy_locked = not enable_cache or not cache_manager.policy_enabled
 
             methods_info: list[dict[str, Any]] = []
             for name in sorted(router.methods.keys()):
@@ -105,12 +104,13 @@ def register_cache_rpc(router: RpcRouter) -> None:
 
             return {
                 "config": {
-                    "enabled": cfg.enabled,
+                    "enabled": False if policy_locked else cfg.enabled,
                     "liefi_timeout_ms": cfg.liefi_timeout_ms,
                     "max_media_mb": cfg.max_media_mb,
                     "max_rpc_entries": cfg.max_rpc_entries,
                     "cache_epoch": cfg.cache_epoch,
                 },
+                "policy_locked": policy_locked,
                 "methods": methods_info,
                 "stats": cache_manager.stats(),
             }
@@ -122,6 +122,8 @@ def register_cache_rpc(router: RpcRouter) -> None:
             rules: list[dict[str, Any]],
         ) -> dict[str, Any]:
             """Сохраняет глобальные настройки и правила кеширования методов в БД."""
+            if (not enable_cache or not cache_manager.policy_enabled) and bool(config.get("enabled", False)):
+                raise ForbiddenError("Кэширование отключено политикой приложения")
             updated_cfg = await save_cache_to_db(db, config, rules)
             return {
                 "status": "saved",

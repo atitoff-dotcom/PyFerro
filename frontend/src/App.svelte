@@ -8,9 +8,10 @@
     logoutAdmin,
     refreshSession,
   } from "./auth.svelte.js";
-  import { rpc } from "./rpc.js";
+  import { rpc, getStoredToken } from "./rpc.js";
   import SeoView from "./SeoView.svelte";
   import CacheView from "./CacheView.svelte";
+  import PluginsView from "./PluginsView.svelte";
   import HelpView from "./HelpView.svelte";
   import UsersView from "./UsersView.svelte";
   import OAuthView from "./OAuthView.svelte";
@@ -35,6 +36,7 @@
     Database,
     Network,
     HardDrive,
+    Puzzle,
     BookOpen,
     LogOut,
     Plus,
@@ -77,7 +79,14 @@
   let publicConfig = $state({
     app_title: "PyFerro 2.0 Admin",
     app_logo_svg: "",
-    allow_registration: true,
+    oauth_enabled: true,
+    oauth_locked: false,
+    allow_registration: false,
+    registration_locked: false,
+    cache_enabled: true,
+    cache_locked: false,
+    refresh_tokens_enabled: false,
+    access_ttl: 900,
     require_email_verification: false,
     providers: [],
   });
@@ -87,7 +96,12 @@
   async function loadPublicConfig() {
     try {
       const res = await rpc.call("system.get_public_config");
-      if (res) publicConfig = res;
+      if (res) {
+        publicConfig = { ...publicConfig, ...res };
+        if ((!publicConfig.allow_registration || publicConfig.registration_locked) && authMode === "register") {
+          authMode = "login";
+        }
+      }
     } catch (e) {
       console.warn("Failed to load public config:", e);
     }
@@ -459,7 +473,7 @@
             Войти
           </Button>
 
-          {#if publicConfig.allow_registration}
+          {#if publicConfig.allow_registration && !publicConfig.registration_locked}
             <div class="text-center pt-1 text-xs">
               <span class="text-muted">Нет аккаунта?</span>
               <button
@@ -536,7 +550,7 @@
       {/if}
 
       <!-- Кнопки внешних провайдеров (OAuth / SSO) -->
-      {#if publicConfig.providers && publicConfig.providers.some(p => p.is_enabled)}
+      {#if publicConfig.oauth_enabled !== false && !publicConfig.oauth_locked && publicConfig.providers && publicConfig.providers.some(p => p.is_enabled)}
         <div class="relative my-4">
           <div class="absolute inset-0 flex items-center"><span class="w-full border-t border-border"></span></div>
           <div class="relative flex justify-center text-[0.7rem] uppercase"><span class="bg-panel px-2 text-muted">или войти через</span></div>
@@ -691,6 +705,16 @@
         </button>
       {/if}
 
+      {#if hasAdminSection("settings")}
+        <button
+          class="nav-btn {activeTab === 'plugins' ? 'active' : ''}"
+          onclick={() => selectTab("plugins")}
+        >
+          <Puzzle size={17} />
+          <span>Плагины</span>
+        </button>
+      {/if}
+
       {#if hasAdminSection("help")}
         <button
           class="nav-btn {activeTab === 'help' ? 'active' : ''}"
@@ -811,6 +835,8 @@
         <SeoView onnotify={handleNotify} />
       {:else if activeTab === "cache"}
         <CacheView onnotify={handleNotify} />
+      {:else if activeTab === "plugins"}
+        <PluginsView onnotify={handleNotify} />
       {:else if activeTab === "help"}
         <HelpView currentSlug={helpSlug} onNavigate={handleHelpNavigate} />
       {/if}

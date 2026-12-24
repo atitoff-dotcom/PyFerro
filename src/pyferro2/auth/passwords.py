@@ -5,14 +5,22 @@
 Не требует внешних C-зависимостей и защищен от атак по времени (`hmac.compare_digest`).
 """
 
+import asyncio
 import hashlib
 import hmac
 import secrets
+from typing import Final
 
 _SCRYPT_N = 16384  # 2^14
 _SCRYPT_R = 8
 _SCRYPT_P = 1
 _KEY_LEN = 32
+
+# Статический валидный scrypt-хэш для фиктивной проверки несуществующего пользователя
+# (выравнивает время ответа auth.login без накладных расходов при импорте модуля).
+DUMMY_PASSWORD_HASH: Final[str] = (
+    "scrypt$" + ("00" * 16) + "$" + ("00" * _KEY_LEN)
+)
 
 
 def hash_password(raw_password: str) -> str:
@@ -57,3 +65,13 @@ def verify_password(raw_password: str, password_hash: str) -> bool:
     ).hex()
 
     return hmac.compare_digest(computed, expected_hex)
+
+
+async def hash_password_async(raw_password: str) -> str:
+    """Асинхронно хэширует пароль в пуле потоков, не блокируя event loop."""
+    return await asyncio.to_thread(hash_password, raw_password)
+
+
+async def verify_password_async(raw_password: str, password_hash: str) -> bool:
+    """Асинхронно проверяет пароль в пуле потоков, не блокируя event loop."""
+    return await asyncio.to_thread(verify_password, raw_password, password_hash)

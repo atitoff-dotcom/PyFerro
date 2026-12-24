@@ -5,6 +5,11 @@ import tailwindcss from "@tailwindcss/vite";
 export default defineConfig({
   base: "/pyferro_admin/",
   plugins: [tailwindcss(), svelte()],
+  server: {
+    fs: {
+      allow: ["..", "."],
+    },
+  },
   build: {
     outDir: "dist",
     emptyOutDir: true,

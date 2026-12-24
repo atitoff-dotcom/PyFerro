@@ -52,6 +52,32 @@ async def get_system_metrics(session_data: SessionData) -> dict:
 
 Чтобы между панелью управления (`/pyferro_admin`), клиентским сайтом и внешними сервисами не возникало путаницы с авторизацией, следуйте стандартному контракту PyFerro.
 
+### 📦 Подключение клиентского SDK (`/pyferro/rpc.js`)
+Не копируйте `rpc.js` в репозиторий приложения — сервер `PyFerroApp` сам отдаёт актуальную версию SDK по `GET` / `HEAD /pyferro/rpc.js` (`ETag` / `304`, `Cache-Control: no-cache`, работает и при `enable_admin_ui=False`):
+
+```javascript
+import { rpc, createPaginator, unpackTabular } from "/pyferro/rpc.js";
+```
+
+Для Vite/Svelte-проектов один раз укажите в `vite.config.js`:
+
+```javascript
+export default {
+  server: {
+    proxy: {
+      "/pyferro": "http://127.0.0.1:8000",
+      "/rpc": "http://127.0.0.1:8000",
+      "/ws": { target: "ws://127.0.0.1:8000", ws: true },
+    },
+  },
+  build: {
+    rollupOptions: {
+      external: ["/pyferro/rpc.js"],
+    },
+  },
+};
+```
+
 ### 🔑 Хранение токена и работа с Cookie
 1. **Основное имя ключа:** `pyferro2_token`.
 2. **Сессионная кука:** `ferro_session` (или `pyferro2_token`).

@@ -166,6 +166,9 @@ class User(Base):
     is_active: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default="1", nullable=False
     )
+    token_version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", nullable=False
+    )
 
     roles: Mapped[list[Role]] = relationship(
         "Role",
@@ -210,3 +213,16 @@ class User(Base):
             roles=role_names,
             permissions=merged_permissions,
         )
+
+
+class RevokedToken(Base):
+    """
+    Реестр отозванных JWT-токенов по `jti` (`pf_revoked_tokens`).
+    Используется на холодном пути проверки токенов (после рестарта воркера или между воркерами).
+    """
+
+    __tablename__ = "pf_revoked_tokens"
+
+    id = None  # type: ignore[assignment]
+    jti: Mapped[str] = mapped_column(String(64), primary_key=True)
+    expires_at: Mapped[int] = mapped_column(Integer, index=True, nullable=False)

@@ -1,7 +1,7 @@
 <script>
   import { onMount } from "svelte";
   import { rpc } from "./rpc.js";
-  import { Button, Input, Card, Badge, Modal, Checkbox, toast } from "./ui/index.js";
+  import { Button, Input, Card, Badge, Modal, Checkbox, Toggle, toast } from "./ui/index.js";
   import {
     Share2,
     Search,
@@ -17,6 +17,7 @@
     Send,
     Palette,
     KeyRound,
+    Lock,
   } from "@lucide/svelte";
 
   let { onnotify = () => {} } = $props();
@@ -26,8 +27,14 @@
   let appLogoSvg = $state("");
   let isSavingBranding = $state(false);
 
+  // Мастер-рубильники и политика приложения
+  let oauthEnabled = $state(true);
+  let oauthLocked = $state(false);
+  let registrationLocked = $state(false);
+  let isSavingOAuthMaster = $state(false);
+
   // Регистрация и SMTP
-  let allowRegistration = $state(true);
+  let allowRegistration = $state(false);
   let requireEmailVerification = $state(false);
   let smtpHost = $state("smtp.gmail.com");
   let smtpPort = $state(587);
@@ -41,10 +48,10 @@
 
   // Провайдеры OAuth
   let providersConfig = $state({
-    vk: { is_enabled: true, client_id: "54878944", client_secret: "", redirect_uri: "https://stage.agrita.ru/auth/callback" },
-    yandex: { is_enabled: false, client_id: "", client_secret: "", redirect_uri: "https://stage.agrita.ru/auth/callback" },
+    vk: { is_enabled: false, client_id: "", client_secret: "", redirect_uri: "" },
+    yandex: { is_enabled: false, client_id: "", client_secret: "", redirect_uri: "" },
     telegram: { is_enabled: false, bot_token: "", bot_username: "" },
-    google: { is_enabled: false, client_id: "", client_secret: "", redirect_uri: "https://stage.agrita.ru/auth/callback" },
+    google: { is_enabled: false, client_id: "", client_secret: "", redirect_uri: "" },
   });
   let isSavingProvider = $state({});
 
@@ -70,9 +77,17 @@
         appLogoSvg = res.branding.config.app_logo_svg || "";
       }
 
-      if (res.registration && res.registration.config) {
-        allowRegistration = res.registration.config.allow_registration ?? true;
-        requireEmailVerification = res.registration.config.require_email_verification ?? false;
+      if (res.oauth) {
+        oauthEnabled = Boolean(res.oauth.is_enabled);
+        oauthLocked = Boolean(res.oauth.policy_locked);
+      }
+
+      if (res.registration) {
+        registrationLocked = Boolean(res.registration.policy_locked);
+        if (res.registration.config) {
+          allowRegistration = Boolean(res.registration.config.allow_registration);
+          requireEmailVerification = Boolean(res.registration.config.require_email_verification);
+        }
       }
 
       if (res.smtp && res.smtp.config) {
@@ -127,17 +142,41 @@
     toast.info("Применен пресет Gmail (smtp.gmail.com:587 STARTTLS)");
   }
 
+  async function toggleOAuthMaster(nextVal) {
+    if (oauthLocked || isSavingOAuthMaster) return;
+    isSavingOAuthMaster = true;
+    try {
+      await rpc.call("oauth.admin_update_config", {
+        key: "oauth",
+        is_enabled: Boolean(nextVal),
+        config: {},
+      });
+      oauthEnabled = Boolean(nextVal);
+      toast.success(
+        oauthEnabled
+          ? "Внешняя авторизация (OAuth) включена"
+          : "Внешняя авторизация (OAuth) отключена"
+      );
+    } catch (e) {
+      toast.error(e.message || "Ошибка переключения OAuth");
+    } finally {
+      isSavingOAuthMaster = false;
+    }
+  }
+
   async function saveSmtpAndRegistration() {
     isSavingSmtp = true;
     try {
-      await rpc.call("oauth.admin_update_config", {
-        key: "registration",
-        is_enabled: true,
-        config: {
-          allow_registration: allowRegistration,
-          require_email_verification: requireEmailVerification,
-        },
-      });
+      if (!registrationLocked) {
+        await rpc.call("oauth.admin_update_config", {
+          key: "registration",
+          is_enabled: true,
+          config: {
+            allow_registration: allowRegistration,
+            require_email_verification: requireEmailVerification,
+          },
+        });
+      }
 
       await rpc.call("oauth.admin_update_config", {
         key: "smtp",
@@ -380,16 +419,24 @@
     <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
       <!-- Флаги регистрации -->
       <div class="space-y-3 bg-panel-header/20 p-3 rounded border border-border">
-        <label class="flex items-center gap-2 cursor-pointer font-medium text-text">
-          <input type="checkbox" bind:checked={allowRegistration} class="accent-accent" />
+        {#if registrationLocked}
+          <div class="flex items-start gap-2 p-2.5 rounded border border-warning bg-warning-subtle/40 text-warning text-xs">
+            <Lock size={14} class="shrink-0 mt-0.5" />
+            <span>
+              Отключено политикой приложения (<code>enable_registration=False</code>). Включение через панель управления заблокировано.
+            </span>
+          </div>
+        {/if}
+        <label class="flex items-center gap-2 font-medium text-text {registrationLocked ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}">
+          <input type="checkbox" bind:checked={allowRegistration} disabled={registrationLocked} class="accent-accent" />
           <span>Разрешить самостоятельную регистрацию новых пользователей</span>
         </label>
         <p class="text-[0.7rem] text-muted ml-5 mt-0 mb-2">
           Если выключено — кнопка регистрации скрывается, а новые аккаунты из соцсетей блокируются.
         </p>
 
-        <label class="flex items-center gap-2 cursor-pointer font-medium text-text">
-          <input type="checkbox" bind:checked={requireEmailVerification} class="accent-accent" />
+        <label class="flex items-center gap-2 font-medium text-text {registrationLocked ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}">
+          <input type="checkbox" bind:checked={requireEmailVerification} disabled={registrationLocked} class="accent-accent" />
           <span>Требовать подтверждение Email (6-значный одноразовый код)</span>
         </label>
         <p class="text-[0.7rem] text-muted ml-5 mt-0 mb-0">
@@ -453,11 +500,48 @@
   </Card>
 
   <!-- Блок 3: Карточки OAuth-провайдеров -->
-  <div>
-    <h2 class="text-sm font-semibold text-text uppercase tracking-wider mb-3">
+  <div class="space-y-3">
+    <h2 class="text-sm font-semibold text-text uppercase tracking-wider m-0">
       Подключенные OAuth-провайдеры
     </h2>
-    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+
+    <Card class="p-3.5 border border-border">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center gap-3">
+          <Toggle
+            checked={oauthEnabled && !oauthLocked}
+            disabled={oauthLocked || isSavingOAuthMaster}
+            onchange={toggleOAuthMaster}
+          />
+          <div>
+            <div class="font-bold text-sm text-text-bright">Внешняя авторизация (OAuth)</div>
+            <div class="text-xs text-muted">
+              Мастер-рубильник: при выключении все OAuth-провайдеры скрываются на экране входа и отклоняются сервером.
+            </div>
+          </div>
+        </div>
+        {#if oauthLocked}
+          <Badge variant="warning">
+            <Lock size={11} />
+            <span>Отключено политикой приложения</span>
+          </Badge>
+        {:else}
+          <Badge variant={oauthEnabled ? "success" : "default"}>
+            {oauthEnabled ? "Активно" : "Выключено"}
+          </Badge>
+        {/if}
+      </div>
+      {#if oauthLocked}
+        <div class="mt-3 flex items-start gap-2 p-2.5 rounded border border-warning bg-warning-subtle/40 text-warning text-xs">
+          <Lock size={14} class="shrink-0 mt-0.5" />
+          <span>
+            Отключено политикой приложения (<code>enable_oauth=False</code>). Внешняя авторизация недоступна независимо от настроек отдельных провайдеров.
+          </span>
+        </div>
+      {/if}
+    </Card>
+
+    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 {oauthLocked || !oauthEnabled ? 'opacity-70' : ''}">
       <!-- VK ID -->
       <Card class="flex flex-col justify-between p-4 border border-border">
         <div>
@@ -469,7 +553,7 @@
               <span class="font-bold text-text-bright text-xs">VK ID</span>
             </div>
             <label class="flex items-center gap-1.5 cursor-pointer text-xs">
-              <input type="checkbox" bind:checked={providersConfig.vk.is_enabled} class="accent-accent" />
+              <input type="checkbox" bind:checked={providersConfig.vk.is_enabled} disabled={oauthLocked} class="accent-accent" />
               <span>Активен</span>
             </label>
           </div>
@@ -477,25 +561,25 @@
           <div class="space-y-1.5 text-xs mt-3">
             <div>
               <label class="text-[0.65rem] text-muted block">App ID:</label>
-              <Input bind:value={providersConfig.vk.client_id} placeholder="54878944" class="text-xs py-0.5" />
+              <Input bind:value={providersConfig.vk.client_id} placeholder="ID приложения VK" disabled={oauthLocked} class="text-xs py-0.5" />
             </div>
             <div>
               <label class="text-[0.65rem] text-muted block">Защищенный ключ:</label>
-              <Input type="password" bind:value={providersConfig.vk.client_secret} placeholder="••••••••" class="text-xs py-0.5" />
+              <Input type="password" bind:value={providersConfig.vk.client_secret} placeholder="••••••••" disabled={oauthLocked} class="text-xs py-0.5" />
             </div>
             <div>
               <label class="text-[0.65rem] text-muted block">Redirect URL:</label>
-              <Input bind:value={providersConfig.vk.redirect_uri} placeholder="/auth/callback" class="text-xs py-0.5" />
+              <Input bind:value={providersConfig.vk.redirect_uri} placeholder="/auth/callback" disabled={oauthLocked} class="text-xs py-0.5" />
             </div>
           </div>
         </div>
 
         <div class="mt-3 pt-2 border-t border-border flex justify-between gap-2">
-          <Button variant="outline" size="sm" onclick={() => testAuth("vk")}>
+          <Button variant="outline" size="sm" onclick={() => testAuth("vk")} disabled={oauthLocked || !oauthEnabled}>
             <ExternalLink size={12} />
             <span>Тест</span>
           </Button>
-          <Button variant="primary" size="sm" onclick={() => saveProvider("vk")} disabled={isSavingProvider["vk"]}>
+          <Button variant="primary" size="sm" onclick={() => saveProvider("vk")} disabled={oauthLocked || isSavingProvider["vk"]}>
             <span>Сохранить</span>
           </Button>
         </div>
@@ -534,11 +618,11 @@
         </div>
 
         <div class="mt-3 pt-2 border-t border-border flex justify-between gap-2">
-          <Button variant="outline" size="sm" onclick={() => testAuth("yandex")}>
+          <Button variant="outline" size="sm" onclick={() => testAuth("yandex")} disabled={oauthLocked || !oauthEnabled}>
             <ExternalLink size={12} />
             <span>Тест</span>
           </Button>
-          <Button variant="primary" size="sm" onclick={() => saveProvider("yandex")} disabled={isSavingProvider["yandex"]}>
+          <Button variant="primary" size="sm" onclick={() => saveProvider("yandex")} disabled={oauthLocked || isSavingProvider["yandex"]}>
             <span>Сохранить</span>
           </Button>
         </div>
@@ -576,7 +660,7 @@
         </div>
 
         <div class="mt-3 pt-2 border-t border-border flex justify-end">
-          <Button variant="primary" size="sm" onclick={() => saveProvider("telegram")} disabled={isSavingProvider["telegram"]}>
+          <Button variant="primary" size="sm" onclick={() => saveProvider("telegram")} disabled={oauthLocked || isSavingProvider["telegram"]}>
             <span>Сохранить</span>
           </Button>
         </div>
@@ -615,11 +699,11 @@
         </div>
 
         <div class="mt-3 pt-2 border-t border-border flex justify-between gap-2">
-          <Button variant="outline" size="sm" onclick={() => testAuth("google")}>
+          <Button variant="outline" size="sm" onclick={() => testAuth("google")} disabled={oauthLocked || !oauthEnabled}>
             <ExternalLink size={12} />
             <span>Тест</span>
           </Button>
-          <Button variant="primary" size="sm" onclick={() => saveProvider("google")} disabled={isSavingProvider["google"]}>
+          <Button variant="primary" size="sm" onclick={() => saveProvider("google")} disabled={oauthLocked || isSavingProvider["google"]}>
             <span>Сохранить</span>
           </Button>
         </div>

@@ -1,13 +1,5 @@
 """
 Высокопроизводительная пагинация для SQLAlchemy 2.0 с автоматической упаковкой в Tabular Data ($tabular).
-
-Поддерживает:
-- Вызов от модели или `Select`: `paginate_tabular(db, Book, **params)` или `paginate_tabular(db, select(Book).where(...), **params)`.
-- Два режима:
-    1. Offset-пагинация (`page=1, limit=20`) с оптимизированным `count(*)` (очистка `order_by`).
-    2. Keyset / Cursor-пагинация (`cursor="...", limit=20`) с выборкой $O(1)$ по индексу без подсчета `count`.
-- Авто-трансляцию фильтров (`filters={"genre": "fiction"}`) и поиска (`search="текст"`).
-- Zero-Hydration: извлечение чистых кортежей или атрибутов с конвертацией `datetime`, `UUID`, `Enum`, `Decimal`.
 """
 
 from __future__ import annotations
@@ -15,14 +7,14 @@ from __future__ import annotations
 import base64
 from collections.abc import Sequence
 from datetime import date, datetime, time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 import json
 import math
 from typing import Any, TypeVar
 import uuid
 
-from sqlalchemy import Select, String, Text, Unicode, UnicodeText, func, inspect, or_, select
+from sqlalchemy import Numeric, Select, String, Text, Unicode, UnicodeText, func, inspect, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pyferro2.db.base import Base
@@ -30,7 +22,7 @@ from pyferro2.db.base import Base
 T = TypeVar("T", bound=Base)
 
 
-def _serialize_val(val: Any) -> Any:
+def _serialize_val(val: Any, *, decimal_as_str: bool = True) -> Any:
     """Безопасно преобразует значение ячейки базы данных в сериализуемый JSON-вид."""
     if val is None or isinstance(val, (int, float, str, bool)):
         return val
@@ -39,20 +31,26 @@ def _serialize_val(val: Any) -> Any:
     if isinstance(val, uuid.UUID):
         return str(val)
     if isinstance(val, Decimal):
-        return float(val)
+        return str(val) if decimal_as_str else float(val)
     if isinstance(val, Enum):
         return val.value
     if isinstance(val, (list, tuple)):
-        return [_serialize_val(v) for v in val]
+        return [_serialize_val(v, decimal_as_str=decimal_as_str) for v in val]
     if isinstance(val, dict):
-        return {k: _serialize_val(v) for k, v in val.items()}
+        return {k: _serialize_val(v, decimal_as_str=decimal_as_str) for k, v in val.items()}
     return str(val)
 
 
-def encode_cursor(val: Any, col: str = "id", direction: str = "desc") -> str:
+def encode_cursor(
+    val: Any,
+    col: str = "id",
+    direction: str = "desc",
+    *,
+    decimal_as_str: bool = True,
+) -> str:
     """Кодирует значение граничной записи в URL-safe base64 токен курсора."""
     payload = {
-        "v": _serialize_val(val),
+        "v": _serialize_val(val, decimal_as_str=decimal_as_str),
         "c": col,
         "d": direction.lower(),
     }
@@ -100,26 +98,10 @@ async def paginate_tabular(
     fields: Sequence[str] | None = None,
     count: bool = True,
     max_limit: int = 500,
-    **extra_params: Any,
+    decimal_as_str: bool = True,
 ) -> dict[str, Any]:
     """
-    Высокопроизводительная пагинация запроса SQLAlchemy с отдачей сжатого пакета `$tabular`.
-
-    Параметры:
-    - `db`: сессия SQLAlchemy (`AsyncSession`).
-    - `target`: модель `Book` или сформированный `select(Book).where(...)`.
-    - `page`: номер страницы (1-indexed). Приоритет отдается `cursor`, если он передан.
-    - `limit`: максимальное количество строк (по умолчанию 20, ограничено `max_limit`).
-    - `cursor`: строковый токен для курсорной пагинации ($O(1)$ по индексу).
-    - `cursor_column`: колонка для курсора (по умолчанию "id").
-    - `search`: поисковая строка (автоматически транслируется в `ILIKE` по строковым полям).
-    - `search_fields`: явный список полей для поиска (если `None` — используются строковые поля модели).
-    - `filters`: словарь точных совпадений `{"status": "published", "category_id": 5}`.
-    - `sort_by`: имя колонки для сортировки.
-    - `order`: направление сортировки (`"asc"` или `"desc"`).
-    - `fields`: список желаемых колонок для вывода (если `None` — берутся все колонки модели).
-    - `count`: вычислять ли точный `total` в режиме `page` (по умолчанию `True`).
-    - `max_limit`: защитный максимум строк на страницу (по умолчанию 500).
+    Универсальная пагинация для ORM-моделей и произвольных `Select`-запросов SQLAlchemy 2.0.
     """
     safe_limit = max(1, min(int(limit or 20), max_limit))
     model_cls = _find_model_class(target)
@@ -194,6 +176,12 @@ async def paginate_tabular(
         if model_cls is not None and hasattr(model_cls, c_col):
             col_target = getattr(model_cls, c_col)
             if hasattr(col_target, "__clause_element__"):
+                col_type = getattr(col_target, "type", None)
+                if isinstance(col_type, Numeric) and isinstance(c_val, str):
+                    try:
+                        c_val = Decimal(c_val)
+                    except InvalidOperation as exc:
+                        raise ValueError(f"Невалидное Decimal-значение курсора: {c_val!r}") from exc
                 if c_dir == "desc":
                     stmt = stmt.where(col_target < c_val)
                 else:
@@ -215,7 +203,12 @@ async def paginate_tabular(
             last_item = raw_items[-1]
             last_val = _extract_item_value(last_item, c_col)
             if last_val is not None:
-                next_cursor = encode_cursor(last_val, col=c_col, direction=c_dir)
+                next_cursor = encode_cursor(
+                    last_val,
+                    col=c_col,
+                    direction=c_dir,
+                    decimal_as_str=decimal_as_str,
+                )
 
     else:
         # ─── РЕЖИМ OFFSET ───
@@ -223,7 +216,6 @@ async def paginate_tabular(
         offset = (safe_page - 1) * safe_limit
 
         if count:
-            # Очищаем order_by в подзапросе подсчета для максимальной скорости СУБД
             count_stmt = select(func.count()).select_from(stmt.order_by(None).subquery())
             total = int((await db.execute(count_stmt)).scalar() or 0)
             pages = max(1, math.ceil(total / safe_limit)) if total > 0 else 1
@@ -248,10 +240,17 @@ async def paginate_tabular(
             last_item = raw_items[-1]
             last_val = _extract_item_value(last_item, active_sort_col_name)
             if last_val is not None:
-                next_cursor = encode_cursor(last_val, col=active_sort_col_name, direction=current_direction)
+                next_cursor = encode_cursor(
+                    last_val,
+                    col=active_sort_col_name,
+                    direction=current_direction,
+                    decimal_as_str=decimal_as_str,
+                )
 
     # 6. Извлечение колонок и формирование tabular строк
-    out_fields, tabular_rows = _format_tabular_rows(raw_items, stmt, model_cls, fields)
+    out_fields, tabular_rows = _format_tabular_rows(
+        raw_items, stmt, model_cls, fields, decimal_as_str=decimal_as_str
+    )
 
     return {
         "$tabular": True,
@@ -292,6 +291,8 @@ def _format_tabular_rows(
     stmt: Select,
     model_cls: type[Base] | None,
     desired_fields: Sequence[str] | None,
+    *,
+    decimal_as_str: bool = True,
 ) -> tuple[list[str], list[list[Any]]]:
     """Формирует итоговый список полей и сериализованные массивы значений."""
     if not items:
@@ -311,7 +312,7 @@ def _format_tabular_rows(
         row_fields = list(first._mapping.keys())
         out_fields = list(desired_fields) if desired_fields else row_fields
         tabular_rows = [
-            [_serialize_val(row._mapping.get(f)) for f in out_fields]
+            [_serialize_val(row._mapping.get(f), decimal_as_str=decimal_as_str) for f in out_fields]
             for row in items
         ]
         return out_fields, tabular_rows
@@ -327,7 +328,7 @@ def _format_tabular_rows(
         out_fields = [k for k in dir(first) if not k.startswith("_")]
 
     tabular_rows = [
-        [_serialize_val(getattr(item, f, None)) for f in out_fields]
+        [_serialize_val(getattr(item, f, None), decimal_as_str=decimal_as_str) for f in out_fields]
         for item in items
     ]
     return out_fields, tabular_rows

@@ -161,6 +161,13 @@ class Database:
     def __init__(self, url: str | None = None, **engine_kwargs: Any) -> None:
         resolved_url = resolve_db_url(url)
         self.url: str = resolved_url
+        if not resolved_url.startswith("sqlite"):
+            engine_kwargs.setdefault("pool_pre_ping", True)
+            engine_kwargs.setdefault("pool_recycle", 1800)
+            if "poolclass" not in engine_kwargs:
+                engine_kwargs.setdefault("pool_size", 20)
+                engine_kwargs.setdefault("max_overflow", 10)
+                engine_kwargs.setdefault("pool_timeout", 30)
         self.engine: AsyncEngine = create_async_engine(resolved_url, **engine_kwargs)
 
         if resolved_url.startswith("sqlite"):

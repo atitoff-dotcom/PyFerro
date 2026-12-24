@@ -1,9 +1,5 @@
 """
 JSON-RPC обработчики файловой подсистемы ядра (`files.*`).
-
-Все методы используют Smart Dependency Injection (`session_data: SessionData`, `db: AsyncSession`)
-и доступны любому авторизованному пользователю (`role=[USER_ROLE, admRole.admin]`)
-либо через матрицу прав (`allow_permissions=True`).
 """
 
 from __future__ import annotations
@@ -36,7 +32,10 @@ def register_file_rpc(
     class files:
         @router.rpc_method(role=_AUTHENTICATED_ROLES)
         async def init_upload(session_data: SessionData) -> dict[str, Any]:
-            tx = storage.init_upload(creator_id=session_data.user_id)
+            try:
+                tx = await storage.init_upload_async(creator_id=session_data.user_id)
+            except ValueError as exc:
+                raise InvalidParamsError(str(exc)) from exc
             return {
                 "status": "ready",
                 "folder_hash": tx.folder_hash,
@@ -48,16 +47,17 @@ def register_file_rpc(
             session_data: SessionData,
             db: AsyncSession,
             folder_hash: str,
-            is_public: bool = True,
+            is_public: bool | None = None,
         ) -> dict[str, Any]:
             if not folder_hash:
                 raise InvalidParamsError("Параметр 'folder_hash' не может быть пустым")
+            effective_public = storage.default_file_public if is_public is None else bool(is_public)
             try:
                 records = await storage.commit_upload(
                     db=db,
                     folder_hash=folder_hash,
                     creator_id=session_data.user_id,
-                    is_public=is_public,
+                    is_public=effective_public,
                 )
             except PermissionError as exc:
                 raise ForbiddenError(str(exc)) from exc
@@ -74,10 +74,10 @@ def register_file_rpc(
         async def rollback(session_data: SessionData, folder_hash: str) -> dict[str, Any]:
             if not folder_hash:
                 raise InvalidParamsError("Параметр 'folder_hash' не может быть пустым")
-            tx = storage.get_transaction(folder_hash)
+            tx = await storage.get_transaction_async(folder_hash)
             if tx is not None and not session_data.is_admin and tx.creator_id != session_data.user_id:
                 raise ForbiddenError("Нельзя отменить чужую транзакцию загрузки")
-            aborted = storage.rollback_upload(folder_hash)
+            aborted = await storage.rollback_upload_async(folder_hash)
             return {"status": "aborted" if aborted else "not_found", "folder_hash": folder_hash}
 
         @router.rpc_method(role=_AUTHENTICATED_ROLES)
@@ -127,7 +127,11 @@ def register_file_rpc(
             if not record.is_public and not session_data.is_admin and record.creator_id != session_data.user_id:
                 raise ForbiddenError("Нет прав на скачивание приватного файла")
 
-            token = token_manager.issue_file_token(file_id=record.id, ttl_seconds=ttl_seconds)
+            if int(ttl_seconds) <= 0:
+                raise InvalidParamsError("Параметр 'ttl_seconds' должен быть положительным")
+            capped_ttl = min(int(ttl_seconds), storage.max_file_token_ttl)
+
+            token = token_manager.issue_file_token(file_id=record.id, ttl_seconds=capped_ttl)
             return {
                 "id": record.id,
                 "token": token,

@@ -147,6 +147,7 @@ class feed:
 | `POST /upload` | Потоковая закачка файлов во временную транзакцию (`O(1)` RAM) |
 | `GET /files/<folder>/<name>` | Защищенная раздача файлов (поддержка `X-Accel-Redirect` и файловых JWT) |
 | `GET /pyferro_admin` | Встроенная панель управления RBAC и CRUD (маршрут `/admin` свободен для вашего приложения) |
+| `GET /pyferro/rpc.js` | Встроенный клиентский JS SDK (`ETag` / `304`, без копирования `rpc.js` в приложение, доступен и при `enable_admin_ui=False`) |
 
 ---
 
@@ -167,3 +168,11 @@ PyFerro 2.0 включает высокопроизводительную под
 - **Дизайн-система GUI:** [docs/v2_3/gui.md](docs/v2_3/gui.md)
 - **Проксирование Nginx / Angie / Caddy:** [docs/v2_3/nginx.md](docs/v2_3/nginx.md)
 - **Табличная пагинация (`$tabular`):** [docs/v2_3/pagination.md](docs/v2_3/pagination.md)
+
+---
+
+## 8. Документация `v2.5.0`
+
+- **Кратко (быстрый старт и чек-лист тестирования):** [docs/v2_5/quick_guide_v2_5_0.md](docs/v2_5/quick_guide_v2_5_0.md)
+- **Развёрнуто (полный справочник API, плагинов, БД и Nginx):** [docs/v2_5/full_reference_v2_5_0.md](docs/v2_5/full_reference_v2_5_0.md)
+- **Миграция `v2.4.x → v2.5.0`:** [docs/v2_5/migrate_app_v2_4_x_to_v2_5_0.md](docs/v2_5/migrate_app_v2_4_x_to_v2_5_0.md)

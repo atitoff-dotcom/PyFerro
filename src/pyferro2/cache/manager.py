@@ -22,6 +22,7 @@ from pyferro2.cache.models import (
     CacheRule,
     CacheRuleRecord,
 )
+from pyferro2.core.json import json_dumps
 from pyferro2.db.engine import set_cache_hooks
 
 # Контекстная переменная для отслеживания таблиц БД, прочитанных в рамках текущего RPC-вызова
@@ -52,7 +53,7 @@ def record_read_table(table_name: str) -> None:
 def compute_etag(data: Any) -> str:
     """Вычисляет быстрый 64-битный ETag (16 hex-символов) через BLAKE2b от сериализованного JSON."""
     try:
-        raw = orjson.dumps(data, option=orjson.OPT_SORT_KEYS)
+        raw = json_dumps(data, sort_keys=True)
     except Exception:
         raw = str(data).encode("utf-8", errors="ignore")
     return hashlib.blake2b(raw, digest_size=8).hexdigest()
@@ -63,7 +64,7 @@ def make_canonical_params(params: dict[str, Any] | list[Any] | None) -> str:
     if not params:
         return "{}"
     try:
-        return orjson.dumps(params, option=orjson.OPT_SORT_KEYS).decode("utf-8")
+        return json_dumps(params, sort_keys=True).decode("utf-8")
     except Exception:
         return str(params)
 
@@ -93,6 +94,7 @@ class CacheManager:
 
     def __init__(self, max_l1_entries: int = 4096) -> None:
         self.config: CacheConfig = CacheConfig()
+        self.policy_enabled: bool = True
         self.max_l1_entries: int = max_l1_entries
         self._l1: OrderedDict[str, ServerCacheEntry] = OrderedDict()
         self._table_to_keys: dict[str, set[str]] = {}
@@ -113,7 +115,7 @@ class CacheManager:
 
     def get_rule(self, method_name: str) -> CacheRule | None:
         """Мгновенно возвращает правило для метода за O(1)."""
-        if not self.config.enabled:
+        if not self.policy_enabled or not self.config.enabled:
             return None
         return self.config.rules.get(method_name)
 
@@ -129,7 +131,7 @@ class CacheManager:
 
     def get_entry(self, cache_key: str) -> ServerCacheEntry | None:
         """Возвращает запись из L1-кеша (проверяя срок действия для стратегии 'ttl')."""
-        if not self.config.enabled:
+        if not self.policy_enabled or not self.config.enabled:
             return None
         entry = self._l1.get(cache_key)
         if entry is None:
@@ -197,10 +199,10 @@ class CacheManager:
             if t_keys is not None:
                 t_keys.discard(cache_key)
 
-    def invalidate_tables(self, mutated_tables: set[str] | frozenset[str]) -> list[str]:
+    def invalidate_tables_local(self, mutated_tables: set[str] | frozenset[str]) -> list[str]:
         """
-        Сбрасывает все записи L1-кеша, которые читали из измененных таблиц `mutated_tables`.
-        Возвращает список затронутых RPC-методов и инициирует WebSocket-рассылку `$cache.invalidate`.
+        Сбрасывает записи L1-кеша, которые читали из `mutated_tables`, БЕЗ рассылки
+        по шине (используется при получении события `cache.invalidate` от другого воркера).
         """
         if not mutated_tables:
             return []
@@ -224,7 +226,14 @@ class CacheManager:
         if keys_to_remove or affected_methods:
             self.invalidations += 1
 
-        methods_list = sorted(affected_methods)
+        return sorted(affected_methods)
+
+    def invalidate_tables(self, mutated_tables: set[str] | frozenset[str]) -> list[str]:
+        """
+        Сбрасывает все записи L1-кеша, которые читали из измененных таблиц `mutated_tables`.
+        Возвращает список затронутых RPC-методов и инициирует рассылку `$cache.invalidate`.
+        """
+        methods_list = self.invalidate_tables_local(mutated_tables)
         if methods_list and self._broadcast_cb is not None:
             try:
                 loop = asyncio.get_running_loop()
@@ -252,6 +261,17 @@ class CacheManager:
                 keys_to_remove.update(m_keys)
         for k in keys_to_remove:
             self._remove_key(k)
+
+    def invalidate_user(self, user_id: int) -> int:
+        """Удаляет все user-scoped записи L1-кеша для указанного пользователя."""
+        keys_to_remove = [
+            k for k, entry in self._l1.items() if entry.user_id == user_id
+        ]
+        for k in keys_to_remove:
+            self._remove_key(k)
+        if keys_to_remove:
+            self.invalidations += 1
+        return len(keys_to_remove)
 
     def clear_l1(self) -> None:
         """Полная очистка серверного L1-кеша."""

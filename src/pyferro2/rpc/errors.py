@@ -53,6 +53,20 @@ class ForbiddenError(RpcError):
     default_message = "Недостаточно прав для вызова метода"
 
 
+class ConflictError(RpcError):
+    """Конфликт выполнения запроса (-32009), например параллельный запрос с тем же `$idempotency_key`."""
+
+    default_code = JsonRpcErrorCode.CONFLICT
+    default_message = "Конфликт выполнения запроса"
+
+
+class RateLimitError(RpcError):
+    """Превышен лимит попыток / запросов (-32029)."""
+
+    default_code = JsonRpcErrorCode.RATE_LIMITED
+    default_message = "Слишком много запросов, попробуйте позже"
+
+
 class MethodNotFoundError(RpcError):
     """Метод не зарегистрирован в роутере (-32601)."""
 

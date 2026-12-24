@@ -94,7 +94,9 @@ def _map_sa_type(col_type: Any) -> str:
         return "boolean"
     if "date" in type_cls_name or "time" in type_cls_name:
         return "datetime"
-    if "float" in type_cls_name or "numeric" in type_cls_name or "decimal" in type_cls_name:
+    if "numeric" in type_cls_name or "decimal" in type_cls_name:
+        return "decimal"
+    if "float" in type_cls_name or "real" in type_cls_name or "double" in type_cls_name:
         return "float"
     return "string"
 

@@ -27,6 +27,7 @@ class ExternalUserProfile:
     display_name: str
     avatar_url: str
     raw_data: dict[str, Any]
+    email_verified: bool = False
 
 
 class BaseProvider:
@@ -117,6 +118,7 @@ class YandexProvider(BaseProvider):
             display_name=display_name,
             avatar_url=avatar_url,
             raw_data=info,
+            email_verified=bool(info.get("default_email")),
         )
 
 
@@ -270,6 +272,7 @@ class VkProvider(BaseProvider):
             display_name=display_name,
             avatar_url=avatar_url,
             raw_data={"token": token_res, "user": u_data},
+            email_verified=bool(u_data.get("verified_email", False)),
         )
 
 class TelegramProvider(BaseProvider):
@@ -393,6 +396,7 @@ class GoogleProvider(BaseProvider):
             display_name=display_name,
             avatar_url=avatar_url,
             raw_data=info,
+            email_verified=bool(info.get("email_verified", False)),
         )
 
 

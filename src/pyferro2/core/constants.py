@@ -58,6 +58,8 @@ class JsonRpcErrorCode(IntEnum):
     # Платформенные коды безопасности PyFerro 2.0
     UNAUTHORIZED = -32001
     FORBIDDEN = -32003
+    CONFLICT = -32009
+    RATE_LIMITED = -32029
 
 
 class WsCloseCode(IntEnum):

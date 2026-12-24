@@ -40,6 +40,14 @@ async def app(tmp_path: Path) -> PyFerroApp:
     return ferro_app
 
 
+async def _enable_registration(app: PyFerroApp) -> None:
+    async with app.db.session() as db:
+        reg_cfg = (await db.execute(select(AuthConfig).where(AuthConfig.key == "registration"))).scalar_one()
+        reg_cfg.is_enabled = True
+        reg_cfg.config = {**reg_cfg.config, "allow_registration": True}
+        await db.commit()
+
+
 @pytest.mark.asyncio
 async def test_public_config_and_branding(app: PyFerroApp) -> None:
     session = Session(session_id="s1", data=app.guest_session_data)
@@ -47,7 +55,8 @@ async def test_public_config_and_branding(app: PyFerroApp) -> None:
 
     assert "app_title" in res
     assert "providers" in res
-    assert res["allow_registration"] is True
+    assert res["allow_registration"] is False
+    assert res["oauth_enabled"] is True
     assert isinstance(res["providers"], list)
     prov_names = [p["name"] for p in res["providers"]]
     assert "vk" in prov_names
@@ -56,6 +65,7 @@ async def test_public_config_and_branding(app: PyFerroApp) -> None:
 
 @pytest.mark.asyncio
 async def test_registration_direct_flow(app: PyFerroApp) -> None:
+    await _enable_registration(app)
     session = Session(session_id="s_reg", data=app.guest_session_data)
 
     res = await app.router.call(
@@ -139,7 +149,7 @@ async def test_oauth_login_seamless_linking_by_email(app: PyFerroApp) -> None:
         db.add(existing_u)
         await db.commit()
 
-    # 2. Мокаем ответ Яндекс-провайдера
+    # 2. Мокаем ответ Яндекс-провайдера (email подтверждён)
     mock_profile = ExternalUserProfile(
         provider="yandex",
         provider_user_id="998877",
@@ -148,6 +158,7 @@ async def test_oauth_login_seamless_linking_by_email(app: PyFerroApp) -> None:
         display_name="Мастер Яндекса",
         avatar_url="https://avatar.url",
         raw_data={"id": 998877},
+        email_verified=True,
     )
 
     with patch.object(PROVIDERS["yandex"], "authenticate", new=AsyncMock(return_value=mock_profile)):
@@ -159,10 +170,16 @@ async def test_oauth_login_seamless_linking_by_email(app: PyFerroApp) -> None:
             await db.commit()
 
         session = Session(session_id="s_oauth", data=app.guest_session_data)
+        url_res = await app.router.call(
+            "oauth.get_auth_url",
+            session,
+            {"provider": "yandex"},
+            db=app.db,
+        )
         res = await app.router.call(
             "oauth.login",
             session,
-            {"provider": "yandex", "code": "fake_auth_code"},
+            {"provider": "yandex", "code": "fake_auth_code", "state": url_res["state"]},
             db=app.db,
         )
 
@@ -216,7 +233,8 @@ async def test_oauth_admin_api(app: PyFerroApp) -> None:
 @pytest.mark.asyncio
 async def test_oauth_login_vk_flow(app: PyFerroApp) -> None:
     """Проверка полного цикла авторизации через VK ID (OAuth 2.1 + PKCE) с получением токена и профиля."""
-    # Включаем провайдер VK
+    # Включаем провайдер VK и регистрацию
+    await _enable_registration(app)
     async with app.db.session() as db:
         vk_cfg_stmt = select(AuthConfig).where(AuthConfig.key == "vk")
         vk_cfg = (await db.execute(vk_cfg_stmt)).scalar_one()
@@ -302,7 +320,8 @@ async def test_oauth_login_telegram_flow(app: PyFerroApp) -> None:
     """Проверка авторизации через Telegram Login Widget с валидацией HMAC-SHA256."""
     bot_token = "123456789:AAFakeTokenForTelegramVerificationXYZ"
 
-    # Включаем провайдер Telegram
+    # Включаем провайдер Telegram и регистрацию
+    await _enable_registration(app)
     async with app.db.session() as db:
         tg_cfg_stmt = select(AuthConfig).where(AuthConfig.key == "telegram")
         tg_cfg = (await db.execute(tg_cfg_stmt)).scalar_one()

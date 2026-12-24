@@ -631,3 +631,48 @@ class TestPyFerroAppRun:
 
         assert called is False
         assert captured["target"] == "main:app"
+
+
+@pytest.mark.asyncio
+async def test_http_rpc_client_sdk_endpoint(app: PyFerroApp) -> None:
+    status, headers, body, _ = await call_rsgi_http(app, "GET", "/pyferro/rpc.js")
+    assert status == 200
+    assert headers["content-type"].startswith("application/javascript")
+    assert headers["cache-control"] == "no-cache"
+    etag = headers["etag"]
+    assert etag.startswith('"') and etag.endswith('"') and len(etag) > 2
+    assert b"export const rpc = new RpcClient();" in body
+
+    # Conditional GET with exact ETag -> 304 Not Modified
+    status_304, headers_304, body_304, _ = await call_rsgi_http(
+        app, "GET", "/pyferro/rpc.js", headers={"if-none-match": etag}
+    )
+    assert status_304 == 304
+    assert body_304 == b""
+    assert headers_304["etag"] == etag
+
+    # Conditional GET with weak ETag -> 304 Not Modified
+    status_weak, _, body_weak, _ = await call_rsgi_http(
+        app, "GET", "/pyferro/rpc.js", headers={"if-none-match": f"W/{etag}"}
+    )
+    assert status_weak == 304
+    assert body_weak == b""
+
+    # HEAD -> 200 with empty body and matching ETag / content-type
+    status_head, headers_head, body_head, _ = await call_rsgi_http(app, "HEAD", "/pyferro/rpc.js")
+    assert status_head == 200
+    assert body_head == b""
+    assert headers_head["etag"] == etag
+    assert headers_head["content-type"] == headers["content-type"]
+
+    # Available even when admin UI is disabled
+    app_no_admin = PyFerroApp(
+        db=Database("sqlite+aiosqlite:///:memory:"),
+        enable_admin_ui=False,
+    )
+    status_no_admin, _, body_no_admin, _ = await call_rsgi_http(
+        app_no_admin, "GET", "/pyferro/rpc.js"
+    )
+    assert status_no_admin == 200
+    assert b"export const rpc = new RpcClient();" in body_no_admin
+    await app_no_admin.db.close()

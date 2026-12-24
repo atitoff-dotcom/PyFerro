@@ -62,7 +62,15 @@ class TestDatabaseAndModels:
 
     def test_clean_schema_no_legacy_columns(self) -> None:
         user_cols = set(User.__table__.columns.keys())
-        assert user_cols == {"id", "username", "password_hash", "email", "full_name", "is_active"}
+        assert user_cols == {
+            "id",
+            "username",
+            "password_hash",
+            "email",
+            "full_name",
+            "is_active",
+            "token_version",
+        }
         # Никаких легаси-полей в таблице пользователя
         assert "login" not in user_cols
         assert "is_admin" not in user_cols

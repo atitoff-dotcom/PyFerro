@@ -24,6 +24,7 @@ from pyferro2.migrations.runner import (
     run_migrations,
 )
 from pyferro2.oauth.models import AuthConfig, OAuthAccount
+import pyferro2.plugins  # noqa: F401
 from pyferro2.seo.models import SeoConfigRecord
 from pyferro2.server import PyFerroApp
 
@@ -157,18 +158,30 @@ def test_migrations_compile_cleanly_for_postgresql_and_sqlite() -> None:
 
 
 def test_migrations_match_orm_metadata_schema() -> None:
+    v25 = importlib.import_module("pyferro2.migrations.migration_v2_5_0")
+    added_cols_by_table: dict[str, set[str]] = getattr(v25, "ADDED_COLUMNS", {})
+
     for version in ("2.0.0", "2.1.0", "2.2.0", "2.3.0"):
         mod_name = f"pyferro2.migrations.migration_v{version.replace('.', '_')}"
         module = importlib.import_module(mod_name)
         for table in module.TABLES:
             assert table.name in Base.metadata.tables, f"{table.name} отсутствует в Base.metadata"
             orm_table = Base.metadata.tables[table.name]
-            assert {c.name for c in table.columns} == {c.name for c in orm_table.columns}
+            expected_cols = {c.name for c in table.columns} | added_cols_by_table.get(table.name, set())
+            assert expected_cols == {c.name for c in orm_table.columns}
             assert {c.name for c in table.primary_key.columns} == {
                 c.name for c in orm_table.primary_key.columns
             }
             for col in table.columns:
                 assert col.nullable == orm_table.columns[col.name].nullable
+
+    for table in v25.TABLES:
+        if table.name in Base.metadata.tables:
+            orm_table = Base.metadata.tables[table.name]
+            assert {c.name for c in table.columns} == {c.name for c in orm_table.columns}
+            assert {c.name for c in table.primary_key.columns} == {
+                c.name for c in orm_table.primary_key.columns
+            }
 
     seo_cols = {c.name for c in Base.metadata.tables["pf_seo_config"].columns}
     assert "created_at" not in seo_cols
@@ -305,3 +318,121 @@ def test_cli_migrate_respects_database_url_and_db_flag(
     with pytest.raises(SystemExit) as exc:
         cli_main.main(["--migrate", "--db"])
     assert exc.value.code == 2
+
+
+def test_v2_5_0_chain_downgrade_upgrade_and_plugin_extra_migrations(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from pyferro2.core import PyFerroPlugin
+    from pyferro2.migrations import migration_v2_5_0
+
+    async def _custom_up(session) -> None:  # noqa: ANN001
+        await session.execute(
+            text("CREATE TABLE IF NOT EXISTS pf_custom_mig_test (id INTEGER PRIMARY KEY)")
+        )
+        await session.commit()
+
+    class CustomMigrationPlugin(PyFerroPlugin):
+        name = "custom_mig"
+        title = "Custom Migration Plugin"
+        migrations = [Migration("custom_mig_001", _custom_up)]
+
+    db = _db(tmp_path, "v25_chain.db")
+
+    async def scenario() -> None:
+        applied = await run_migrations(db)
+        assert "2.0.0" in applied and "2.5.0" in applied
+        assert await run_migrations(db) == []
+
+        expected_v25_tables = {
+            "pf_revoked_tokens",
+            "pf_idempotency",
+            "pf_refresh_tokens",
+            "pf_upload_tx",
+            "pf_audit_log",
+            "pf_plugin_config",
+        }
+        assert expected_v25_tables <= await _tables(db)
+
+        async with db.session() as session:
+            cols = await session.execute(text("PRAGMA table_info(pf_auth_user)"))
+            col_names = {row[1] for row in cols}
+            assert "token_version" in col_names
+
+            await migration_v2_5_0.downgrade(session)
+            assert not (expected_v25_tables & await _tables(db))
+
+            await migration_v2_5_0.upgrade(session)
+            assert expected_v25_tables <= await _tables(db)
+
+    asyncio.run(scenario())
+
+    app = PyFerroApp(db=db)
+    app.use(CustomMigrationPlugin())
+    assert app.handle_cli(["--migrate"]) is True
+    out = capsys.readouterr().out
+    assert "custom_mig_001" in out
+    assert "pf_custom_mig_test" in asyncio.run(_tables(db))
+    assert "custom_mig_001" in asyncio.run(_applied(db))
+
+    assert app.handle_cli(["--migrate"]) is True
+    assert "актуальна" in capsys.readouterr().out
+    asyncio.run(db.close())
+
+
+def test_pending_migration_hint_matches_entrypoint_and_db(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    import sys
+
+    from pyferro2.core import PyFerroPlugin
+
+    # 1. Script entrypoint -> suggests python <script> --migrate and logs it on startup()
+    db_script = _db(tmp_path, "script_hint.db")
+    app_script = PyFerroApp(db=db_script)
+    monkeypatch.setattr(sys, "argv", ["main.py"])
+    assert app_script._format_migrate_hint() == "python main.py --migrate"
+
+    with caplog.at_level(logging.WARNING, logger="pyferro2.server.app"):
+        asyncio.run(app_script.startup())
+    assert any("python main.py --migrate" in rec.message for rec in caplog.records)
+    asyncio.run(app_script.shutdown())
+
+    # 2. Non-script entrypoint with custom DB URL (with password masked) + custom SQLite DB
+    monkeypatch.setattr(sys, "argv", ["granian"])
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    custom_db = _db(tmp_path, "custom_hint.db")
+    app_custom = PyFerroApp(db=custom_db)
+    hint_sqlite = app_custom._format_migrate_hint()
+    assert "--db" in hint_sqlite
+    assert str(tmp_path / "custom_hint.db") in hint_sqlite
+
+    monkeypatch.setattr(custom_db, "url", "postgresql+asyncpg://user:secretpass@localhost/mydb")
+    hint_pg = app_custom._format_migrate_hint()
+    assert "--db" in hint_pg
+    assert "secretpass" not in hint_pg
+    assert "***" in hint_pg
+    asyncio.run(custom_db.close())
+
+    # 3. Non-script entrypoint with default DB URL and no plugin migrations
+    default_db = Database()
+    app_default = PyFerroApp(db=default_db)
+    assert app_default._format_migrate_hint() == "python -m pyferro2 --migrate"
+
+    # With plugin migrations on default DB, mentions script option too
+    async def _noop_up(session) -> None:  # noqa: ANN001
+        pass
+
+    class DummyMigPlugin(PyFerroPlugin):
+        name = "dummy_mig_hint"
+        title = "Dummy Migration Hint Plugin"
+        migrations = [Migration("dummy_mig_hint_001", _noop_up)]
+
+    app_default.use(DummyMigPlugin())
+    hint_plugin = app_default._format_migrate_hint()
+    assert "--db" in hint_plugin
+    assert "миграций плагинов" in hint_plugin
+    asyncio.run(default_db.close())

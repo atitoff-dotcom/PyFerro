@@ -2,18 +2,22 @@
 Модуль отправки почты (SMTP) и управления кодами подтверждения email.
 
 Без сторонних библиотек: использует встроенный `smtplib` + `ssl` + `asyncio.to_thread`.
-Поддерживает Gmail (STARTTLS / SSL), Яндекс, Mail.ru и кастомные SMTP-серверы.
+Хранилище `EmailVerificationStore` хранит только `password_hash`, сравнивает коды через
+`hmac.compare_digest` и автоматически очищает протухшие записи.
 """
 
 import asyncio
 from datetime import datetime, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+import hmac
 import logging
 import secrets
 import smtplib
 import ssl
 from typing import Any
+
+from pyferro2.auth.passwords import hash_password
 
 logger = logging.getLogger("pyferro2.oauth.mailer")
 
@@ -89,6 +93,7 @@ async def send_email(
 class EmailVerificationStore:
     """
     Хранилище временных кодов подтверждения email в памяти с TTL.
+    Пароли хранятся исключительно в виде scrypt-хэша (`password_hash`).
     """
 
     def __init__(self, code_ttl_seconds: int = 600, max_attempts: int = 5) -> None:
@@ -100,20 +105,39 @@ class EmailVerificationStore:
         """Генерирует криптографически стойкий 6-значный цифровой код."""
         return f"{secrets.randbelow(1_000_000):06d}"
 
+    def sweep_expired(self, now: float | None = None) -> int:
+        """Удаляет просроченные черновики регистрации."""
+        ts = datetime.now(timezone.utc).timestamp() if now is None else now
+        expired = [email for email, rec in self._pending.items() if ts > rec["expires_at"]]
+        for email in expired:
+            self._pending.pop(email, None)
+        return len(expired)
+
     def set_pending_registration(
         self,
         email: str,
-        password: str,
+        password: str | None = None,
         username: str = "",
         full_name: str = "",
+        *,
+        password_hash: str | None = None,
     ) -> str:
-        """Сохраняет черновик регистрации и возвращает 6-значный код."""
+        """Сохраняет черновик регистрации (с `password_hash`) и возвращает 6-значный код."""
+        now = datetime.now(timezone.utc).timestamp()
+        self.sweep_expired(now)
+
+        if password_hash:
+            pw_hash = password_hash
+        elif password:
+            pw_hash = hash_password(password)
+        else:
+            raise ValueError("Требуется password_hash или password")
+
         norm_email = email.strip().lower()
         code = self.generate_code()
-        now = datetime.now(timezone.utc).timestamp()
         self._pending[norm_email] = {
             "code": code,
-            "password": password,
+            "password_hash": pw_hash,
             "username": username,
             "full_name": full_name,
             "expires_at": now + self.code_ttl_seconds,
@@ -123,15 +147,17 @@ class EmailVerificationStore:
 
     def verify_code(self, email: str, code: str) -> dict[str, Any] | None:
         """
-        Проверяет введенный код.
-        Возвращает данные пользователя при успехе, либо None при ошибке/истечении.
+        Проверяет введенный код за постоянное время (`hmac.compare_digest`).
+        Возвращает данные пользователя с `password_hash` при успехе, либо None.
         """
+        now = datetime.now(timezone.utc).timestamp()
+        self.sweep_expired(now)
+
         norm_email = email.strip().lower()
         record = self._pending.get(norm_email)
         if not record:
             return None
 
-        now = datetime.now(timezone.utc).timestamp()
         if now > record["expires_at"]:
             self._pending.pop(norm_email, None)
             return None
@@ -141,11 +167,11 @@ class EmailVerificationStore:
             self._pending.pop(norm_email, None)
             return None
 
-        if record["code"] == code.strip():
+        if hmac.compare_digest(record["code"], code.strip()):
             self._pending.pop(norm_email, None)
             return {
                 "email": norm_email,
-                "password": record["password"],
+                "password_hash": record["password_hash"],
                 "username": record["username"],
                 "full_name": record["full_name"],
             }
